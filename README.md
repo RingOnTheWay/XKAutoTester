@@ -1,17 +1,22 @@
 <div align="center">
 
-<img src="./electron/assets/icon.png" alt="XKAutoTester" align="center" height="96" />
+![XKAutoTester](./electron/assets/icon.png)
 
 # XKAutoTester
 
 **基于 Electron + Python 的自动化测试平台**
 
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.12-3c873a?style=flat-square)](https://www.python.org)
-[![Electron](https://img.shields.io/badge/Electron-43-47848f?style=flat-square)](https://www.electronjs.org)
-[![Vite](https://img.shields.io/badge/Vite-7-646cff?style=flat-square)](https://vitejs.dev)
-[![Version](https://img.shields.io/badge/Version-0.1.7--dev.1-9cf?style=flat-square)](https://github.com/RingOnTheWay/XKAutoTester)
-[![Platform](https://img.shields.io/badge/Platform-Windows-0078d7?style=flat-square)](https://www.microsoft.com/windows)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
+
+![Python](https://img.shields.io/badge/Python-3.12-3c873a?style=flat-square)
+
+![Electron](https://img.shields.io/badge/Electron-43-47848f?style=flat-square)
+
+![Vite](https://img.shields.io/badge/Vite-7-646cff?style=flat-square)
+
+![Version](https://img.shields.io/badge/Version-0.1.7--dev.1-9cf?style=flat-square)
+
+![Platform](https://img.shields.io/badge/Platform-Windows-0078d7?style=flat-square)
 
 **简体中文 | [English](docs/README_EN.md)**
 
@@ -21,7 +26,7 @@
 
 </div>
 
-***
+---
 
 ## 概述
 
@@ -59,19 +64,19 @@ XKAutoTester 是一个功能强大的自动化测试平台，结合了 Electron 
 
 ## 技术架构
 
-|  组件  |              技术栈             |
-| :--: | :--------------------------: |
-| 桌面应用 | Electron 43 + 原生 HTML/CSS/JS + Vite 5 / electron-vite |
-| 渲染层架构 | MVC（Controller / Model / View / Mixin）|
-| 测试框架 |        Pytest + Allure       |
-| 移动测试 |     Appium + UiAutomator2    |
-| 设备控制 |         ADB + Scrcpy         |
-| 蓝牙模拟 |     PySerial + MB026A 模块     |
-| 代码生成 |          Jinja 模板引擎          |
-|  包管理 |  uv (Python) + npm (Node.js) |
-|  图标  |         Lucide Icons         |
-|  国际化 |            i18next           |
-|  打包  |    electron-builder (NSIS)   |
+|   组件  |                          技术栈                          |
+| :---: | :---------------------------------------------------: |
+|  桌面应用 | Electron 43 + 原生 HTML/CSS/JS + Vite 5 / electron-vite |
+| 渲染层架构 |         MVC（Controller / Model / View / Mixin）        |
+|  测试框架 |                    Pytest + Allure                    |
+|  移动测试 |                 Appium + UiAutomator2                 |
+|  设备控制 |                      ADB + Scrcpy                     |
+|  蓝牙模拟 |                  PySerial + MB026A 模块                 |
+|  代码生成 |                       Jinja 模板引擎                      |
+|  包管理  |              uv (Python) + npm (Node.js)              |
+|   图标  |                      Lucide Icons                     |
+|  国际化  |                        i18next                        |
+|   打包  |                electron-builder (NSIS)                |
 
 ## 架构概览
 
@@ -166,17 +171,17 @@ sequenceDiagram
 
 ## 环境要求
 
-| 工具                         |  版本要求  | 说明            |
-| :------------------------- | :----: | :------------ |
-| Python                     | 3.10+（内置 3.12） | 测试执行核心        |
-| Node.js                    |   22+  | Electron 运行环境 |
-| JDK                        |   17+  | Allure 报告生成依赖 |
+| 工具                         |          版本要求          | 说明            |
+| :------------------------- | :--------------------: | :------------ |
+| Python                     |     3.10+（内置 3.12）     | 测试执行核心        |
+| Node.js                    |           22+          | Electron 运行环境 |
+| JDK                        |           17+          | Allure 报告生成依赖 |
 | Allure                     | 2.x（内置 npm allure 3.9） | 测试报告生成        |
-| Android SDK Platform-tools |   36   | ADB 工具        |
-| Android SDK Build-tools    | 29.0.3 | aapt2 工具      |
-| Scrcpy                     |  3.3.3 | 设备屏幕镜像控制      |
+| Android SDK Platform-tools |           36           | ADB 工具        |
+| Android SDK Build-tools    |         29.0.3         | aapt2 工具      |
+| Scrcpy                     |          3.3.3         | 设备屏幕镜像控制      |
 
-> \[!NOTE]
+> [!NOTE]>   
 > 安装包已内置 Python 3.12、Android SDK、Scrcpy、CP210x 串口驱动，无需手动配置。开发模式下需自行安装 JDK 与 Node.js。
 
 ## 安装
@@ -259,17 +264,18 @@ npm run build:vite
 
 完整的操作指南请参阅以下教程：
 
-| 编号 | 教程 | 内容 |
-|:--:|------|------|
-| 01 | [安装与环境配置](docs/tutorials/zh-CN/01-installation.md) | 开发环境搭建、依赖安装、首次启动、Vite 模式 |
-| 02 | [测试用例管理](docs/tutorials/zh-CN/02-test-case.md) | 用例创建、步骤配置、代码生成、蓝牙 Mock |
-| 03 | [页面元素封装](docs/tutorials/zh-CN/03-page-package.md) | 应用-页面-元素三级管理、APK 自动解析、Inspector 元素检查 |
-| 04 | [测试执行与报告](docs/tutorials/zh-CN/04-test-execution.md) | 计划管理、测试运行、Allure 报告查看、循环执行 |
-| 05 | [设备连接与投屏](docs/tutorials/zh-CN/05-device-connection.md) | 设备连接、Scrcpy 投屏、文件管理、APK 安装、蓝牙设备发现 |
-| 06 | [定时计划与循环执行](docs/tutorials/zh-CN/06-scheduled-plan.md) | cron 定时触发、循环执行、失败处理策略、智能调度 |
-| 07 | [系统设置](docs/tutorials/zh-CN/07-settings.md) | 语言/主题/通知/数据路径/版本更新/防休眠 |
+|  编号 | 教程                                                      | 内容                                   |
+| :-: | ------------------------------------------------------- | ------------------------------------ |
+|  01 | [安装与环境配置](docs/tutorials/zh-CN/01-installation.md)      | 开发环境搭建、依赖安装、首次启动、Vite 模式             |
+|  02 | [测试用例管理](docs/tutorials/zh-CN/02-test-case.md)          | 用例创建、步骤配置、代码生成、蓝牙 Mock               |
+|  03 | [页面元素封装](docs/tutorials/zh-CN/03-page-package.md)       | 应用-页面-元素三级管理、APK 自动解析、Inspector 元素检查 |
+|  04 | [测试执行与报告](docs/tutorials/zh-CN/04-test-execution.md)    | 计划管理、测试运行、Allure 报告查看、循环执行           |
+|  05 | [设备连接与投屏](docs/tutorials/zh-CN/05-device-connection.md) | 设备连接、Scrcpy 投屏、文件管理、APK 安装、蓝牙设备发现    |
+|  06 | [定时计划与循环执行](docs/tutorials/zh-CN/06-scheduled-plan.md)  | cron 定时触发、循环执行、失败处理策略、智能调度           |
+|  07 | [系统设置](docs/tutorials/zh-CN/07-settings.md)             | 语言/主题/通知/数据路径/版本更新/防休眠               |
 
 > English guides are available at [docs/tutorials/en-US/](docs/tutorials/en-US/)
+
 
 ## 项目结构
 
