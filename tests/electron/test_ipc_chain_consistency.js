@@ -74,11 +74,12 @@ test('IPC 四层链一致: constants / preload expose / main handler / renderer 
 
 // R27: 进度事件字段契约 — main 发送字段与 renderer 读取字段必须一致
 // (bytesPerSecond 旧名被 speed 取代后 renderer 仍读旧名 → 速度空白 bug)
-test('进度事件字段契约: UpdateService 发送 speed, settings view 读取 speed', () => {
-  const us = read(path.join(ROOT, 'electron', 'src', 'main', 'services', 'UpdateService.js'));
+// R29 C1: 进度发送方随 DownloadSession 深模块提取移至 services/update/DownloadSession.js
+test('进度事件字段契约: DownloadSession 发送 speed, settings view 读取 speed', () => {
+  const session = read(path.join(ROOT, 'electron', 'src', 'main', 'services', 'update', 'DownloadSession.js'));
   const view = read(path.join(ROOT, 'electron', 'renderer', 'tabs', 'settings', 'view.js'));
   // main 侧事件负载含 speed 字段
-  assert.ok(/speed:\s*currentSpeed/.test(us), 'UpdateService 进度事件应含 speed: currentSpeed');
+  assert.ok(/speed:\s*currentSpeed/.test(session), 'DownloadSession 进度事件应含 speed: currentSpeed');
   // renderer 侧优先读取 progress.speed
   assert.ok(/progress\.speed/.test(view), 'settings view 应读取 progress.speed');
 });

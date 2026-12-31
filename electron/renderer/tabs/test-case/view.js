@@ -11,6 +11,8 @@
  */
 import { Icons } from '../../icons.js';
 import { escapeHtml as escapeHtmlUtil } from '../../core/utils/html.js';
+// R29 C3: 下拉定位收敛到 core/utils 单一实现
+import { positionDropdown as positionDropdownUtil } from '../../core/utils/dropdownPosition.js';
 import { DeviceCascadeSelect } from '../../components/device-cascade-select.js';
 import { applySelectRoute } from './modules/selectFieldRoutes.js';
 // R24 P2-10: 步骤渲染域拆分 (renderSteps → renderPageConfig)
@@ -397,45 +399,14 @@ export class TestCaseView {
    * 定位下拉框到选中区域下方
    */
   positionDropdown(selected, options) {
-    const rect = selected.getBoundingClientRect();
-
-    if (rect.width === 0 && rect.height === 0) {
-      options.style.top = '50%';
-      options.style.left = '50%';
-      options.style.width = `${DROPDOWN_FALLBACK_WIDTH_PX}px`;
-      options.style.transform = 'translate(-50%, -50%)';
-      return;
-    }
-
-    const viewportHeight = window.innerHeight;
-    options.classList.add('show');
-    const actualOptionsHeight = options.offsetHeight || DROPDOWN_FALLBACK_WIDTH_PX;
-
-    const gap = DROPDOWN_GAP_PX;
-    const threshold = DROPDOWN_SPACE_THRESHOLD;
-    let top;
-
-    const spaceBelow = viewportHeight - rect.bottom - gap;
-    const spaceAbove = rect.top - gap;
-    const requiredSpaceBelow = actualOptionsHeight * threshold;
-
-    if (spaceAbove >= actualOptionsHeight && spaceBelow < requiredSpaceBelow) {
-      top = rect.top - actualOptionsHeight - gap;
-    } else if (spaceBelow >= actualOptionsHeight) {
-      top = rect.bottom + gap;
-    } else if (spaceAbove >= actualOptionsHeight) {
-      top = rect.top - actualOptionsHeight - gap;
-    } else {
-      top =
-        spaceBelow >= spaceAbove
-          ? rect.bottom + gap
-          : Math.max(DROPDOWN_MIN_TOP_OFFSET_PX, rect.top - actualOptionsHeight - gap);
-    }
-
-    options.style.top = `${top}px`;
-    options.style.left = `${rect.left}px`;
-    options.style.width = `${rect.width}px`;
-    options.style.transform = '';
+    // R29 C3: 收敛到 core/utils/dropdownPosition 单一实现 (常量语义保持)
+    positionDropdownUtil(selected, options, {
+      gap: DROPDOWN_GAP_PX,
+      threshold: DROPDOWN_SPACE_THRESHOLD,
+      minTopOffset: DROPDOWN_MIN_TOP_OFFSET_PX,
+      fallbackWidth: DROPDOWN_FALLBACK_WIDTH_PX,
+      resetTransform: '',
+    });
   }
 
   /**

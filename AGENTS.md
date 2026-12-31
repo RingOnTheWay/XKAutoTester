@@ -108,7 +108,10 @@ XKAutoTester/
 │   │   │   │   ├── TestCaseCodeGenerator.js # 测试用例 Python 代码生成（单文件, 原 5 mixin 合回）
 │   │   │   │   ├── TestCaseService.js   # 测试用例 CRUD（自管理 JSON I/O, 未继承 JsonFileCrudService; 内部依赖 TestCaseCodeGenerator）
 │   │   │   │   ├── TestPlanService.js   # 测试计划管理（继承 JsonFileCrudService）
-│   │   │   │   ├── UpdateService.js     # 自动更新（GitHub Releases API 下载/安装）
+│   │   │   │   ├── UpdateService.js     # 自动更新（GitHub Releases API 下载/安装; 下载会话委托 update/）
+│   │   │   │   ├── update/              # 自动更新子模块（R29, ADR-0013）
+│   │   │   │   │   ├── DownloadSession.js # 下载会话状态机（进度/速度/取消归因/完整性, 深模块）
+│   │   │   │   │   └── streamSource.js    # 下载流源 fetch adapter（DownloadSession.openStream 生产实现）
 │   │   │   │   ├── UserDataMigrator.js  # 用户数据迁移（从 UserDataService 拆出）
 │   │   │   │   ├── UserDataService.js   # 用户数据路径管理（AppData 迁移/配置同步）
 │   │   │   │   ├── VersionService.js    # 版本信息读取（version.json）
@@ -134,7 +137,7 @@ XKAutoTester/
 │   │   │   ├── EventEmitter.js          # 事件发射器
 │   │   │   └── utils/                   # html.js + confirmModal.js（通用确认弹窗 Promise 版，P2-3 收敛）+ scheduledPlanStatus.js（定时计划状态公共映射）+ markdown.js（零依赖 GFM 子集 Markdown→安全 HTML 渲染器，更新弹窗 changelog 用）
 │   │   ├── tabs/                        # 5 个 Tab（MVC 单体：controller/model/view/index/tab.html；mixin 已全部合回）
-│   │   │   ├── test-execution/          # 测试执行
+│   │   │   ├── test-execution/          # 测试执行（view 组合根 + views/ 子域：Directory/TestPlans/RunOutput/PlanEditor/ScheduledPlans/Report/PortModal；model 门面 + models/ 5 子模型）
 │   │   │   ├── page-package/            # 页面封装
 │   │   │   ├── test-case/               # 测试用例（含 modules/：FileBrowser/OptionPanel/StepEditor/TestCaseEditor/selectFieldRoutes）
 │   │   │   ├── android-connection/      # 安卓连接
@@ -240,6 +243,7 @@ XKAutoTester/
 │   └── CP210x_Windows_Drivers/          # CP210x 串口驱动
 ├── scripts/
 │   ├── sync_version.py                  # 版本同步脚本（package.json ↔ version.json ↔ pyproject.toml）
+│   ├── update-feed-server.js            # 本地更新源（dev-only, mock GitHub Releases；免打包/免发版验证更新链路，R30/ADR-0016）
 │   └── *.ps1                            # 发布脚本（check-releases/check-tag/list-assets/patch-body/publish-release）
 ├── dev-records/                         # 开发记录（Electron 升级/安全修复等，已被 gitignore 忽略）
 ├── refactor-rfcs/                       # 已清空并加入 gitignore（历史 RFC 不再维护，勿依赖）
@@ -587,7 +591,7 @@ python -m main --test-paths <paths> --markers <markers> --test-plan <name>
 
 | Tab | data-tab | MVC 路径 | 结构说明 |
 |-----|----------|---------|-----|
-| 测试执行 | test-execution | tabs/test-execution/ | MVC 单体（mixin 已合回） |
+| 测试执行 | test-execution | tabs/test-execution/ | view 组合根 + views/ 7 子域；model 门面 + models/ 5 子模型；controller 接 BaseController + #ipc 接缝 |
 | 页面封装 | page-package | tabs/page-package/ | MVC 单体 |
 | 测试用例 | test-case | tabs/test-case/ | MVC 单体 + modules/（4 个模块） |
 | 安卓连接 | android-connection | tabs/android-connection/ | MVC 单体（mixin 已合回） |

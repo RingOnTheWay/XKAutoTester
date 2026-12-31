@@ -101,18 +101,18 @@ function makeFakeUpdateSource(release = null, error = null) {
   };
 }
 
-function makeFakeDownloadStrategy(result = null, error = null) {
-  const calls = { download: [], cancel: 0 };
+function makeFakeDownloadSession(result = null, error = null) {
+  const calls = { start: [], cancel: 0 };
   return {
     calls,
-    async download(downloadUrl, filePath, eventSender) {
-      calls.download.push({ downloadUrl, filePath, eventSender });
+    async start(downloadUrl, filePath, eventSender) {
+      calls.start.push({ downloadUrl, filePath, eventSender });
       if (error) throw error;
       return result || { success: true, filePath, message: 'Download completed' };
     },
-    cancelDownload() {
+    cancel() {
       calls.cancel++;
-      return { success: true };
+      return { success: true, state: 'cancelled', message: 'Download cancellation requested' };
     },
   };
 }
@@ -134,7 +134,7 @@ function makeFakeApp(opts = {}) {
   const userDataService = makeFakeUserDataService(opts.configPath || '/fake/config');
   const fileSystem = makeFakeFileSystem(opts.fileSystem || {});
   const updateSource = makeFakeUpdateSource(opts.release || null, opts.updateSourceError || null);
-  const downloadStrategy = makeFakeDownloadStrategy(opts.downloadResult || null, opts.downloadError || null);
+  const downloadSession = makeFakeDownloadSession(opts.downloadResult || null, opts.downloadError || null);
   const installStrategy = makeFakeInstallStrategy(opts.installResult || null, opts.installError || null);
   const versionComparatorCalls = { compare: [] };
   const versionComparator =
@@ -149,7 +149,7 @@ function makeFakeApp(opts = {}) {
 
   const svc = new UpdateService(versionService, userDataService, {
     updateSourceFactory: () => updateSource,
-    downloadStrategyFactory: () => downloadStrategy,
+    downloadSessionFactory: () => downloadSession,
     installStrategyFactory: () => installStrategy,
     fileSystemFactory: () => fileSystem,
     versionComparator,
@@ -169,7 +169,7 @@ function makeFakeApp(opts = {}) {
     userDataService,
     fileSystem,
     updateSource,
-    downloadStrategy,
+    downloadSession,
     installStrategy,
     versionComparatorCalls,
   };
@@ -195,12 +195,15 @@ function makeRelease(opts = {}) {
 
 // ── 测试 ────────────────────────────────────────────────
 
-test('constructor 收 5 factory + 5 实例建 + _initialized=false', () => {
-  const { svc, fileSystem, updateSource, downloadStrategy, installStrategy } = makeFakeApp();
+test('constructor 收 factory + 实例建 + _initialized=false', () => {
+  const { svc, fileSystem, updateSource, downloadSession, installStrategy } = makeFakeApp();
 
   assert.strictEqual(svc._initialized, false, '懒初始化 flag 初始 false');
   assert.strictEqual(svc._updateSource, updateSource, 'updateSource 实例建');
-  assert.strictEqual(svc._downloadStrategy, downloadStrategy, 'downloadStrategy 实例建');
+  assert.strictEqual(typeof svc._streamSource, 'function', 'streamSource (openStream 生产 adapter) 建');
+  assert.strictEqual(svc._activeSession, null, '初始无在飞下载会话');
+  assert.strictEqual(svc._downloadTimeoutMs, 300000, '默认下载超时 300s');
+  assert.strictEqual(typeof svc._downloadSessionFactory, 'function', 'downloadSessionFactory 注入');
   assert.strictEqual(svc._installStrategy, installStrategy, 'installStrategy 实例建');
   assert.strictEqual(svc._fileSystem, fileSystem, 'fileSystem 实例建');
   assert.strictEqual(typeof svc._versionComparator, 'function', 'versionComparator 注入');
@@ -376,7 +379,7 @@ test('checkForUpdate 更高 pre-release 版本仍检测到更新', async () => {
 });
 
 test('downloadUpdate 已存在文件返快路径 {success, filePath, message}', async () => {
-  const { svc, fileSystem, downloadStrategy } = makeFakeApp({
+  const { svc, fileSystem, downloadSession } = makeFakeApp({
     configPath: '/fake/config',
     expectedSha256: 'a'.repeat(64), // R10: 注入 hash 避免 missing_hash 拒绝
     fileSystem: {
@@ -397,12 +400,12 @@ test('downloadUpdate 已存在文件返快路径 {success, filePath, message}', 
   assert.strictEqual(result.success, true);
   assert.strictEqual(result.filePath, expectedFilePath);
   assert.strictEqual(result.message, 'File already downloaded');
-  // downloadStrategy 不应被调
-  assert.strictEqual(downloadStrategy.calls.download.length, 0, '快路径不调 downloadStrategy');
+  // downloadSession 不应被建
+  assert.strictEqual(downloadSession.calls.start.length, 0, '快路径不建会话');
 });
 
-test('downloadUpdate 不存在调 downloadStrategy.download', async () => {
-  const { svc, downloadStrategy } = makeFakeApp({
+test('downloadUpdate 不存在调 session.start', async () => {
+  const { svc, downloadSession } = makeFakeApp({
     configPath: '/fake/config',
     expectedSha256: 'a'.repeat(64), // R10: 注入 hash 避免 missing_hash 拒绝
     fileSystem: {
@@ -424,8 +427,8 @@ test('downloadUpdate 不存在调 downloadStrategy.download', async () => {
   assert.strictEqual(result.success, true);
   assert.strictEqual(result.filePath, expectedFilePath);
   assert.strictEqual(result.message, 'Download completed');
-  assert.strictEqual(downloadStrategy.calls.download.length, 1, 'downloadStrategy.download 调 1 次');
-  assert.deepEqual(downloadStrategy.calls.download[0], {
+  assert.strictEqual(downloadSession.calls.start.length, 1, 'session.start 调 1 次');
+  assert.deepEqual(downloadSession.calls.start[0], {
     downloadUrl: 'https://github.com/RingOnTheWay/XKAutoTester/releases/download/v2.0.0/2.0.0.exe',
     filePath: expectedFilePath,
     eventSender,
@@ -648,27 +651,23 @@ test('setAllowInsecureSSL 同值幂等: 不重复构建 factory', () => {
   assert.strictEqual(spy.calls.length, 1, 'factory 不重新调');
 });
 
-test('setAllowInsecureSSL 同步重建 downloadStrategy factory', () => {
+test('setAllowInsecureSSL 同步重建 streamSource factory', () => {
   const sourceSpy = makeSpyUpdateSourceFactory();
-  const downloadCalls = [];
-  const downloadSpy = (httpsAgent) => {
-    downloadCalls.push(httpsAgent);
-    return {
-      async download() {
-        return { success: true };
-      },
-    };
+  const streamCalls = [];
+  const streamSourceSpy = (httpsAgent) => {
+    streamCalls.push(httpsAgent);
+    return async () => ({ totalLength: 0, reader: { read: async () => ({ done: true }) } });
   };
   const svc = new UpdateService(makeFakeVersionService(), makeFakeUserDataService(), {
     updateSourceFactory: sourceSpy,
-    downloadStrategyFactory: downloadSpy,
+    streamSourceFactory: streamSourceSpy,
   });
-  assert.strictEqual(downloadCalls.length, 1, 'download factory 初始 1 次');
+  assert.strictEqual(streamCalls.length, 1, 'streamSource factory 初始 1 次');
 
   svc.setAllowInsecureSSL(true);
 
-  assert.strictEqual(downloadCalls.length, 2, 'download factory 重新调');
-  assert.strictEqual(downloadCalls[1], svc._httpsAgent, 'download factory 收新 agent');
+  assert.strictEqual(streamCalls.length, 2, 'streamSource factory 重新调');
+  assert.strictEqual(streamCalls[1], svc._httpsAgent, 'streamSource factory 收新 agent');
 });
 
 // ── defaultUpdateServiceFactory 纯构造 (M4: 副作用外移至 updateServiceInitializer) ──
@@ -995,7 +994,7 @@ test('downloadUpdate 快路径文件已存在 + SHA256 匹配 → 直接返回',
 test('downloadUpdate 快路径文件已存在 + SHA256 不匹配 → 删除 + 重新下载', async () => {
   const filePath = path.join('/fake/config', 'updates', 'setup.exe');
   let currentHash = 'wrong-hash';
-  const { svc, fileSystem, downloadStrategy } = makeAppWithSha256({
+  const { svc, fileSystem, downloadSession } = makeAppWithSha256({
     expectedHash: '2'.repeat(64),
     existsResults: { [filePath]: true },
   });
@@ -1017,7 +1016,7 @@ test('downloadUpdate 快路径文件已存在 + SHA256 不匹配 → 删除 + �
 
   assert.strictEqual(result.success, true, '重下载后应成功');
   assert.ok(fileSystem.calls.unlink.length >= 1, '缓存文件应被删除');
-  assert.strictEqual(downloadStrategy.calls.download.length, 1, '应触发重新下载');
+  assert.strictEqual(downloadSession.calls.start.length, 1, '应触发重新下载');
 });
 
 test('installUpdate 安装前 SHA256 匹配 → 调 installStrategy', async () => {
@@ -1049,7 +1048,7 @@ test('installUpdate 安装前 SHA256 不匹配 → 抛错 + 不调 installStrate
 // R10: 严格拒绝无 hash 版本 (安全闭环) ─────────────────────────
 
 test('R10 downloadUpdate 无 _expectedSha256 (checkForUpdate 未调) → 拒绝下载 + missing_hash code', async () => {
-  const { svc, downloadStrategy } = makeFakeApp({
+  const { svc, downloadSession } = makeFakeApp({
     fileSystem: { defaultExists: false, readdirResult: [] },
   });
 
@@ -1065,12 +1064,12 @@ test('R10 downloadUpdate 无 _expectedSha256 (checkForUpdate 未调) → 拒绝�
       return true;
     }
   );
-  assert.strictEqual(downloadStrategy.calls.download.length, 0, '不应触发下载');
+  assert.strictEqual(downloadSession.calls.start.length, 0, '不应触发下载');
 });
 
 test('R10 downloadUpdate checkForUpdate 调了但 Release 无 hash → 拒绝下载 + missing_hash code', async () => {
   const release = makeRelease({ body: 'Release notes without hash' });
-  const { svc, downloadStrategy } = makeFakeApp({
+  const { svc, downloadSession } = makeFakeApp({
     release,
     fileSystem: { defaultExists: false, readdirResult: [] },
   });
@@ -1087,7 +1086,7 @@ test('R10 downloadUpdate checkForUpdate 调了但 Release 无 hash → 拒绝下
       return true;
     }
   );
-  assert.strictEqual(downloadStrategy.calls.download.length, 0, '不应触发下载');
+  assert.strictEqual(downloadSession.calls.start.length, 0, '不应触发下载');
 });
 
 test('R10 installUpdate 无 _expectedSha256 → 拒绝安装 + missing_hash code', async () => {
@@ -1192,7 +1191,7 @@ test('P0-4 isTrustedDownloadUrl: 仅放行 GitHub release 域', () => {
 });
 
 test('P0-4 downloadUpdate 路径穿越文件名被裁剪为 basename', async () => {
-  const { svc, downloadStrategy } = makeFakeApp({
+  const { svc, downloadSession } = makeFakeApp({
     expectedSha256: 'deadbeef',
     downloadResult: { success: true },
   });
@@ -1202,8 +1201,8 @@ test('P0-4 downloadUpdate 路径穿越文件名被裁剪为 basename', async () 
     null
   );
   assert.strictEqual(result.success, true, result.error || '');
-  const call = downloadStrategy.calls.download[0];
-  assert.ok(call, 'downloadStrategy 应被调用');
+  const call = downloadSession.calls.start[0];
+  assert.ok(call, 'downloadSession 应被 start');
   // 关键安全断言: 下载目标路径必须位于 updateDir 内且不含 '..' 穿越
   assert.ok(!call.filePath.includes('..'), '下载路径不得包含路径穿越');
   assert.ok(call.filePath.endsWith('victim.exe'), '应使用裁剪后的文件名 (basename)');
@@ -1361,11 +1360,48 @@ test('P3-2 无 asset 标记 (旧格式单 hash) 仍回退首个 SHA256', () => {
 
 // ── R27: 下载取消 (UI 取消/叉 → abort) ──
 
-test('R27 cancelDownload 代理到 downloadStrategy', async () => {
-  const { svc, downloadStrategy } = makeFakeApp();
+test('R27 cancelDownload 无活跃会话 → 幂等成功 (no_active), 不建会话', async () => {
+  const { svc, downloadSession } = makeFakeApp();
   const r = await svc.cancelDownload();
   assert.strictEqual(r.success, true);
-  assert.strictEqual(downloadStrategy.calls.cancel, 1, 'service 代理应调 strategy.cancelDownload');
+  assert.strictEqual(r.state, 'no_active', '无活跃会话应标 no_active (权威词汇 state)');
+  assert.strictEqual(downloadSession.calls.cancel, 0, '无活跃会话不调 session.cancel');
+});
+
+test('R29 cancelDownload 活跃会话 → 代理到 session.cancel', async () => {
+  let releaseStart;
+  const session = {
+    calls: { cancel: 0 },
+    start: () =>
+      new Promise((r) => {
+        releaseStart = r;
+      }),
+    cancel() {
+      this.calls.cancel++;
+      return { success: true, state: 'cancelled', message: 'Download cancellation requested' };
+    },
+  };
+  const svc = new UpdateService(makeFakeVersionService('1.0.0'), makeFakeUserDataService('/fake/config'), {
+    downloadSessionFactory: () => session,
+    fileSystemFactory: () => makeFakeFileSystem(),
+  });
+  svc._expectedSha256 = 'a'.repeat(64);
+
+  const p = svc.downloadUpdate(
+    'https://github.com/RingOnTheWay/XKAutoTester/releases/download/v2.0.0/x.exe',
+    'XKAutoTester Setup v2.0.0.exe',
+    null
+  );
+  await Promise.resolve(); // downloadUpdate 同步注册 _activeSession 后 await start
+
+  const r = svc.cancelDownload();
+  assert.strictEqual(r.state, 'cancelled', '活跃会话取消 → 代理返回 cancelled');
+  assert.strictEqual(session.calls.cancel, 1, '代理到 session.cancel');
+
+  releaseStart({ success: false, state: 'cancelled', message: 'Download cancelled' });
+  const result = await p;
+  assert.strictEqual(result.state, 'cancelled');
+  assert.strictEqual(svc._activeSession, null, '结算后清在飞会话引用');
 });
 
 test('R27 downloadUpdate 收到 cancelled 结果 → 短路返回, 不报 SHA 校验失败', async () => {
@@ -1382,46 +1418,8 @@ test('R27 downloadUpdate 收到 cancelled 结果 → 短路返回, 不报 SHA �
   assert.ok(!result.filePath, '取消不产生安装文件');
 });
 
-// ── 权威词汇回归: 取消请求过 / abort 期间连接错误 → 归 cancelled, 不 reject (防双 toast) ──
-
-test('权威词汇: 取消请求后初始 fetch AbortError → 归 cancelled 不 reject (防双 toast)', async () => {
-  const svc = new UpdateService(makeFakeVersionService('1.0.0'), makeFakeUserDataService('/fake/config'), {});
-  const originalFetch = global.fetch;
-  global.fetch = async () => {
-    throw Object.assign(new Error('aborted'), { name: 'AbortError' });
-  };
-  try {
-    svc.cancelDownload(); // 请求取消 (置取消旗 + abort)
-    const result = await svc._downloadStrategy.download(
-      'https://github.com/RingOnTheWay/XKAutoTester/releases/download/x/y.exe',
-      '/tmp/y.exe',
-      null
-    );
-    assert.strictEqual(result.state, 'cancelled', '取消期间连接期 AbortError 应归 cancelled 而非 reject');
-  } finally {
-    global.fetch = originalFetch;
-  }
-});
-
-test('权威词汇: 已请求取消 (非 AbortError 错误) → 归 cancelled 不 reject', async () => {
-  const svc = new UpdateService(makeFakeVersionService('1.0.0'), makeFakeUserDataService('/fake/config'), {});
-  const originalFetch = global.fetch;
-  global.fetch = async () => {
-    const e = Object.assign(new Error('stream destroyed'), { name: 'ERR_STREAM_DESTROYED' });
-    svc._downloadStrategy._cancelled = true; // 模拟 cancelDownload 已置旗 (与流进行中取消等价)
-    throw e;
-  };
-  try {
-    const result = await svc._downloadStrategy.download(
-      'https://github.com/RingOnTheWay/XKAutoTester/releases/download/x/y.exe',
-      '/tmp/y.exe',
-      null
-    );
-    assert.strictEqual(result.state, 'cancelled', '请求过取消 + 非 AbortError 错误也应归 cancelled');
-  } finally {
-    global.fetch = originalFetch;
-  }
-});
+// ── 权威词汇回归: 取消归因 (连接期 AbortError / 已置旗非 AbortError) 已下沉至
+//    DownloadSession — 见 tests/electron/test_download_session.js (R29 C1) ──
 
 // ── R27: fetch 化错误分类回归 — 底层错误在 error.cause, 原只看 error.code → 全落 unknown ──
 
@@ -1476,7 +1474,7 @@ test('R27 checkForUpdate latestVersionDisplay 与 latestVersion 同步时返回�
 // ── R27: 取消下载无活跃 → 幂等成功 (no_active), 不报 no_active_download 打扰 UI ──
 
 test('R27 cancelDownload 无活跃下载幂等成功 (state=no_active)', async () => {
-  // 用默认 downloadStrategyFactory (真实 strategy, 无网络/fs 触发): 初始无活跃下载
+  // 用默认 downloadSessionFactory (真实 DownloadSession, 无网络/fs 触发): 初始无活跃下载
   const svc = new UpdateService(makeFakeVersionService('1.0.0'), makeFakeUserDataService('/fake/config'), {});
   const result = svc.cancelDownload();
   assert.strictEqual(result.success, true, '无活跃下载取消应幂等成功');

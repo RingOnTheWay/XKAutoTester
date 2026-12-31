@@ -7,6 +7,10 @@
  * - 所有外部依赖 (spawn/fs/monitor/admZip/asyncFs) 通过构造注入, 便于单元测试
  * - upload: stat → push (start/stop monitor)
  * - download: isDir 判断 → 单文件 pull / 目录 tar+TarExtractor+AdmZip
+ *
+ * R29 C6: push/pull 一次性命令收敛到 ProcessRunner (spawnHelper) — settled 守护 + timeout
+ * + stdout/stderr 累积 单点维护; tar 目录下载保留裸 spawn (需 stdout.pipe 二进制流,
+ * ProcessRunner 的文本累积语义不适用)。
  */
 const path = require('path');
 const fs = require('fs');
@@ -17,6 +21,7 @@ const asyncFs = require('../../utils/asyncFs');
 const AdbProgressMonitor = require('../AdbProgressMonitor');
 const pathHelper = require('../../utils/pathHelper');
 const AdbPathQuoter = require('./AdbPathQuoter');
+const { ProcessRunner } = require('../spawnHelper');
 
 // P1-4: ADB 传输超时 (10min, 对齐 ApkInstaller ProcessRunner)。
 // 设备半死/线缆抖动时 spawn 的 close/error 可能永不触发, 无超时则 Promise 永久挂起
@@ -62,6 +67,9 @@ class FileTransferService {
     // 统一 adb 路径解析根 (与 ADBService 用同一 projectRoot; 未注入时回退到传统值)
     this._projectRoot = projectRoot || process.resourcesPath || process.cwd();
     this._spawn = spawnFn || spawn;
+    // R29 C6: push/pull 一次性命令经统一 ProcessRunner 接缝 (settled 守护 + timeout + 累积);
+    // 复用注入的 spawnFn 保持测试面。tar 二进制管道 (stdout.pipe) 不走 runner (见文件头注)。
+    this._runner = new ProcessRunner({ spawnFn: this._spawn });
     this._fs = fsDep || fs;
     this._monitorFactory = progressMonitorFactory || ((opts) => new AdbProgressMonitor(opts));
     this._admZipFactory = admZipFactory || (() => new AdmZip());
@@ -108,59 +116,35 @@ class FileTransferService {
       const pushArgs = deviceId ? ['-s', deviceId, 'push', localPath, remotePath] : ['push', localPath, remotePath];
 
       const adbPath = this._getAdbPath();
-      const pushProcess = this._spawn(adbPath, pushArgs, { windowsHide: true });
 
       monitor.start(500);
 
-      const pushResult = await new Promise((resolve) => {
-        let pushStdout = '';
-        let pushStderr = '';
-        let settled = false;
-        // P1-4: 超时兜底 — kill 子进程 + 停 monitor + resolve, 防永久挂起
-        const timeoutTimer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          try {
-            pushProcess.kill();
-          } catch {
-            /* 已退出 */
-          }
-          monitor.stop();
-          resolve({
-            success: false,
-            stdout: pushStdout,
-            stderr: 'adb push timeout',
-            error: 'timeout',
-          });
-        }, this._transferTimeoutMs);
-
-        pushProcess.stdout.on('data', (data) => {
-          pushStdout += data.toString();
-        });
-        pushProcess.stderr.on('data', (data) => {
-          pushStderr += data.toString();
-        });
-        pushProcess.on('close', (code) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeoutTimer);
-          monitor.stop();
-          const success = code === 0 || pushStderr.includes('file pushed') || pushStdout.includes('file pushed');
-          resolve({ success, stdout: pushStdout, stderr: pushStderr, code });
-        });
-        pushProcess.on('error', (error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeoutTimer);
-          monitor.stop();
-          resolve({
-            success: false,
-            stdout: pushStdout,
-            stderr: pushStderr,
-            error: error.message,
-          });
-        });
+      // R29 C6: 经 ProcessRunner 执行 (settled 守护 + 超时 kill 单点维护; 行为冻结映射见下)
+      const pushRaw = await this._runner.execute({
+        command: adbPath,
+        args: pushArgs,
+        timeout: this._transferTimeoutMs,
       });
+      monitor.stop();
+
+      const pushResult = {
+        success: false,
+        stdout: pushRaw.stdout,
+        stderr: pushRaw.stderr,
+        code: pushRaw.code,
+        error: undefined,
+      };
+      if (pushRaw.timedOut) {
+        // P1-4 超时兜底语义保持: 专属 stderr 哨兵 + error=timeout
+        pushResult.stderr = 'adb push timeout';
+        pushResult.error = 'timeout';
+      } else if (pushRaw.error) {
+        // spawn 失败 (ENOENT/adb 缺失) / spawn 返回 null → error 透出
+        pushResult.error = pushRaw.error;
+      } else {
+        pushResult.success =
+          pushRaw.code === 0 || pushResult.stderr.includes('file pushed') || pushResult.stdout.includes('file pushed');
+      }
 
       if (!pushResult.success) {
         const errorMsg = pushResult.stderr || pushResult.error || 'Failed to push file to device';
@@ -394,83 +378,49 @@ class FileTransferService {
       : ['pull', '-p', remotePath, finalLocalPath];
 
     const adbPath = this._getAdbPath();
-    const pullProcess = this._spawn(adbPath, pullArgs, { windowsHide: true });
 
-    let errorOutput = '';
-
-    pullProcess.stdout.on('data', (data) => {
-      const output = data.toString();
-      const progressMatch = output.match(/\[(\d+)\/(\d+)\s+\((\d+)%\)\]/);
-      if (progressMatch) {
-        const percentage = parseInt(progressMatch[3]);
-        monitor.emit(percentage, 'downloading', this._i18n.t('fileManager.downloading'));
-      }
+    // R29 C6: 经 ProcessRunner 执行; 进度正则经 onStdout 流式解析, stderr 由 runner 累积
+    const pullRaw = await this._runner.execute({
+      command: adbPath,
+      args: pullArgs,
+      timeout: this._transferTimeoutMs,
+      onStdout: (output) => {
+        const progressMatch = output.match(/\[(\d+)\/(\d+)\s+\((\d+)%\)\]/);
+        if (progressMatch) {
+          monitor.emit(parseInt(progressMatch[3]), 'downloading', this._i18n.t('fileManager.downloading'));
+        }
+      },
     });
 
-    pullProcess.stderr.on('data', (data) => {
-      errorOutput += data.toString();
-    });
+    // P1-4 超时兜底语义保持 (专属文案)
+    if (pullRaw.timedOut) {
+      monitor.emit(100, 'error', this._i18n.t('fileManager.downloadFailed'), 'adb pull timeout');
+      return { success: false, error: this._i18n.t('fileManager.downloadFailed'), output: '' };
+    }
 
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        resolve(result);
+    // spawn 失败 (ENOENT/adb 缺失) / spawn 返回 null → 与超时同为失败终态
+    if (pullRaw.error) {
+      monitor.emit(100, 'error', this._i18n.t('fileManager.downloadFailed'), pullRaw.error);
+      return { success: false, error: this._i18n.t('fileManager.downloadFailed'), output: '' };
+    }
+
+    if (pullRaw.code === 0) {
+      monitor.emit(100, 'success', this._i18n.t('main.fileDownloaded', { path: finalLocalPath }));
+      return {
+        success: true,
+        output: this._i18n.t('main.fileDownloaded', {
+          path: finalLocalPath,
+        }),
+        localPath: finalLocalPath,
       };
+    }
 
-      // P1-4: 超时兜底 — kill 子进程 + 停 monitor + resolve, 防永久挂起
-      const timeoutTimer = setTimeout(() => {
-        if (settled) return;
-        try {
-          pullProcess.kill();
-        } catch {
-          /* 已退出 */
-        }
-        monitor.emit(100, 'error', this._i18n.t('fileManager.downloadFailed'), 'adb pull timeout');
-        finish({
-          success: false,
-          error: this._i18n.t('fileManager.downloadFailed'),
-          output: '',
-        });
-      }, this._transferTimeoutMs);
-
-      // spawn 失败 (ENOENT/adb 缺失) 只发 error 不发 close, 必须在此处结束 Promise
-      pullProcess.on('error', (error) => {
-        // R24 P2-1: settled 短路
-        if (settled) return;
-        clearTimeout(timeoutTimer);
-        monitor.emit(100, 'error', this._i18n.t('fileManager.downloadFailed'), error.message);
-        finish({
-          success: false,
-          error: this._i18n.t('fileManager.downloadFailed'),
-          output: '',
-        });
-      });
-
-      pullProcess.on('close', (code) => {
-        // R24 P2-1: settled 短路 — 超时后 close 不再 emit success/fail 矛盾事件
-        if (settled) return;
-        clearTimeout(timeoutTimer);
-        if (code === 0) {
-          monitor.emit(100, 'success', this._i18n.t('main.fileDownloaded', { path: finalLocalPath }));
-          finish({
-            success: true,
-            output: this._i18n.t('main.fileDownloaded', {
-              path: finalLocalPath,
-            }),
-            localPath: finalLocalPath,
-          });
-        } else {
-          const errMsg = this._i18n.t('main.pullFailed', {
-            code,
-            error: errorOutput.trim(),
-          });
-          monitor.emit(100, 'error', errMsg, errMsg);
-          finish({ success: false, error: errMsg });
-        }
-      });
+    const errMsg = this._i18n.t('main.pullFailed', {
+      code: pullRaw.code,
+      error: pullRaw.stderr.trim(),
     });
+    monitor.emit(100, 'error', errMsg, errMsg);
+    return { success: false, error: errMsg };
   }
 
   /**

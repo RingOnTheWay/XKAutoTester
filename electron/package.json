@@ -8,6 +8,7 @@
     "dev": "electron-vite dev",
     "dev:legacy": "electron . --dev",
     "test": "node --require ../tests/electron/_setup.js --test --test-force-exit ../tests/electron/test_*.js",
+    "update:feed": "node ../scripts/update-feed-server.js",
     "build": "electron-builder",
     "build-win": "electron-builder --win",
     "build-lite-win": "electron-builder --win --config electron-builder.lite.yml",

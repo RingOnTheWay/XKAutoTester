@@ -1,72 +1,56 @@
 import { Action } from '../../core/Action.js';
 import { Toast } from '../../components/toast.js';
 import { showConfirmModal } from '../../core/utils/confirmModal.js';
-import { createBindings } from '../../core/utils/bindings.js';
+import { BaseController } from '../../core/BaseController.js';
 
 /**
  * TestExecutionController - 测试执行 Tab 控制器
  * 绑定 Model 事件到 View 渲染，绑定 DOM 事件到 Model 方法
  *
- * R10: 原 5 个 controller mixin (ModelEvents/DomBinding/TestPlans/ScheduledPlans/DevicePort)
- *      已内联到本类，移除 Object.assign prototype 注入。方法体保持不变，this.model/this.view
- *      经 getter 暴露，this.cleanups 同理。
+ * R10: 原 5 个 controller mixin 内联到本类，移除 Object.assign prototype 注入。
+ * R29 C2: 接入 BaseController (生命周期模板方法 bindModelEvents/bindDomEvents/onReady,
+ *         unbinds/unbindModel 双容器) + IPC 订阅/命令收敛到注入接缝 #ipc (默认 window.electronAPI)
+ *         + view 经子域访问 (this.view.<域>.<方法>)。
  */
-export class TestExecutionController {
-  #model;
-  #view;
-  // 统一生命周期词汇 createBindings (原 #cleanups 数组, 词汇与其它 tab 对齐)
-  #cleanups = createBindings();
+export class TestExecutionController extends BaseController {
+  /** IPC 接缝 (R29 C2: 测试可注入 fake; 生产默认 window.electronAPI) */
+  #ipc;
 
-  constructor(model, view) {
-    this.#model = model;
-    this.#view = view;
+  constructor(model, view, ipc = window.electronAPI) {
+    super(model, view);
+    this.#ipc = ipc;
   }
 
   // ─── 生命周期 ────────────────────────────────────────────
+  // init/destroy 由 BaseController 模板方法提供:
+  //   init = bindModelEvents + bindDomEvents + onReady; destroy 收口 unbinds/unbindModel + model.destroy
 
-  async init() {
-    this.bindModelEvents();
-    this.bindUserActions();
-    this.bindIpcEvents();
-    await this.#model.load();
+  async onReady() {
+    await this.model.load();
     // 显示测试计划和定时计划区域（HTML 中默认 hidden）
-    this.#view.showTestPlanSection();
-    this.#view.showScheduledPlanSection();
+    this.view.testPlans.showSection();
+    this.view.scheduledPlans.showSection();
     // 设置初始视图状态
-    this.#view.updateRunButtonState(false, false);
-    this.#view.updatePlanButtons(false, false);
-    this.#view.updateScheduledPlanButtons(false);
-    this.#view.updateViewReportButton(false);
-  }
-
-  destroy() {
-    this.#cleanups.run();
-    this.#model.destroy();
+    this.view.output.updateRunButtonState(false, false);
+    this.view.testPlans.updatePlanButtons(false, false);
+    this.view.scheduledPlans.updateScheduledPlanButtons(false);
+    this.view.output.updateViewReportButton(false);
   }
 
   // ─── Tab 生命周期 ──────────────────────────────────────────
 
   onTabActivated() {
     // 刷新数据
-    this.#model.loadTestPlans();
-    this.#model.loadScheduledPlans();
+    this.model.loadTestPlans();
+    this.model.loadScheduledPlans();
   }
 
   onTabDeactivated() {
     // 无特殊处理
   }
 
-  // ─── 访问器（暴露私有字段给内联方法） ────────────────────
-
-  get model() {
-    return this.#model;
-  }
-  get view() {
-    return this.#view;
-  }
-  get cleanups() {
-    return this.#cleanups;
-  }
+  // ─── 访问器 ─────────────────────────────────────────────
+  // model/view getter 由 BaseController 提供; 解绑容器为 unbinds/unbindModel
 
   // ═════════════════════════════════════════════════════════════════
   // ─── Model 事件 → View 渲染（原 controllerModelEventsMixin） ─────
@@ -77,8 +61,8 @@ export class TestExecutionController {
     const view = this.view;
 
     // 测试计划列表变更
-    this.onModel(model, 'testPlans-changed', (plans) => {
-      view.renderTestPlans(
+    this.onModel('testPlans-changed', (plans) => {
+      view.testPlans.renderTestPlans(
         plans,
         model.currentTestPlan?.id,
         (plan) => {
@@ -94,15 +78,15 @@ export class TestExecutionController {
     });
 
     // 当前测试计划变更
-    this.onModel(model, 'currentTestPlan-changed', (plan) => {
-      view.selectTestPlanItem(plan?.id);
+    this.onModel('currentTestPlan-changed', (plan) => {
+      view.testPlans.selectTestPlanItem(plan?.id);
       // 选中测试计划时取消定时计划选中
       if (plan && model.currentScheduledPlan) {
         model.deselectScheduledPlan();
       }
-      view.updatePlanButtons(!!plan, model.isRunning);
-      view.updateRunButtonState(!!plan, model.isRunning);
-      view.updateViewReportButton(!!plan);
+      view.testPlans.updatePlanButtons(!!plan, model.isRunning);
+      view.output.updateRunButtonState(!!plan, model.isRunning);
+      view.output.updateViewReportButton(!!plan);
 
       // 根据测试计划自动设置测试目录，并禁用/启用"选择测试目录"按钮
       if (plan && plan.testFiles && plan.testFiles.length > 0) {
@@ -117,11 +101,11 @@ export class TestExecutionController {
         // 同步设置 selectedTestFiles（runTests/checkAndroidDeviceConfig/checkBlePortConfig 依赖此值）
         model.setSelectedTestFiles(plan.testFiles);
         // 选中计划时禁用"选择测试目录"按钮
-        view.updateSelectDirectoryButton(true);
+        view.directory.updateSelectDirectoryButton(true);
         // 用计划的testTypes渲染测试类型，并禁用checkbox
         const testTypes = plan.testTypes || [];
         const markers = testTypes.map((t) => (typeof t === 'string' ? t : t?.name || t));
-        view.displayTestTypes(
+        view.testPlans.displayTestTypes(
           markers,
           null,
           false,
@@ -134,15 +118,15 @@ export class TestExecutionController {
       } else {
         // 取消选中或计划无文件时清空目录并启用按钮
         model.updateSelectedDirectory(null, null);
-        view.updateSelectDirectoryButton(false);
+        view.directory.updateSelectDirectoryButton(false);
         // 清空测试类型显示，恢复占位消息
-        view.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
+        view.testPlans.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
       }
     });
 
     // 定时计划列表变更
-    this.onModel(model, 'scheduledPlans-changed', (plans) => {
-      view.renderScheduledPlansList(
+    this.onModel('scheduledPlans-changed', (plans) => {
+      view.scheduledPlans.renderScheduledPlansList(
         plans,
         model.currentScheduledPlan?.id,
         (plan) => {
@@ -158,20 +142,20 @@ export class TestExecutionController {
     });
 
     // 当前定时计划变更
-    this.onModel(model, 'currentScheduledPlan-changed', (plan) => {
-      view.selectScheduledPlanItem(plan?.id);
+    this.onModel('currentScheduledPlan-changed', (plan) => {
+      view.scheduledPlans.selectScheduledPlanItem(plan?.id);
       // 选中定时计划时取消测试计划选中
       if (plan && model.currentTestPlan) {
         model.deselectTestPlan();
       }
-      view.updateScheduledPlanButtons(!!plan);
+      view.scheduledPlans.updateScheduledPlanButtons(!!plan);
 
       if (plan) {
         // 选中定时计划时：自动选中关联的测试计划（不启用编辑/删除按钮）
         const testPlanIds = (plan.testPlans || []).map((p) => (typeof p === 'string' ? p : p.id));
 
         // 视觉上高亮关联的测试计划卡片
-        view.highlightTestPlanItems(testPlanIds);
+        view.testPlans.highlightTestPlanItems(testPlanIds);
 
         // 找到关联的测试计划来显示目录和测试类型
         const allPlans = model.testPlans;
@@ -186,63 +170,63 @@ export class TestExecutionController {
           // 显示测试类型（禁用状态）
           const testTypes = firstPlan.testTypes || [];
           const markers = testTypes.map((t) => (typeof t === 'string' ? t : t?.name || t));
-          view.displayTestTypes(markers, null, false, () => {}, true, testTypes);
+          view.testPlans.displayTestTypes(markers, null, false, () => {}, true, testTypes);
         } else {
           model.updateSelectedDirectory(null, null);
-          view.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
+          view.testPlans.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
         }
 
         // 不启用测试计划的编辑/删除按钮
-        view.updatePlanButtons(false, model.isRunning);
-        view.updateSelectDirectoryButton(true);
-        view.updateRunButtonState(true, model.isRunning);
-        view.updateViewReportButton(true);
+        view.testPlans.updatePlanButtons(false, model.isRunning);
+        view.directory.updateSelectDirectoryButton(true);
+        view.output.updateRunButtonState(true, model.isRunning);
+        view.output.updateViewReportButton(true);
       } else {
-        view.highlightTestPlanItems([]);
+        view.testPlans.highlightTestPlanItems([]);
         model.setSelectedTestFiles([]);
         model.updateSelectedDirectory(null, null);
-        view.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
-        view.updatePlanButtons(false, model.isRunning);
-        view.updateSelectDirectoryButton(false);
-        view.updateRunButtonState(false, model.isRunning);
-        view.updateViewReportButton(false);
+        view.testPlans.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
+        view.testPlans.updatePlanButtons(false, model.isRunning);
+        view.directory.updateSelectDirectoryButton(false);
+        view.output.updateRunButtonState(false, model.isRunning);
+        view.output.updateViewReportButton(false);
       }
     });
 
     // 运行状态变更
-    this.onModel(model, 'isRunning-changed', (isRunning) => {
+    this.onModel('isRunning-changed', (isRunning) => {
       view.updateUIForRunning(isRunning);
-      view.updateRunButtonState(!!model.currentTestPlan, isRunning);
+      view.output.updateRunButtonState(!!model.currentTestPlan, isRunning);
       // 运行结束后，若仍有测试计划选中，保持"选择测试目录"按钮禁用
       if (!isRunning && model.currentTestPlan) {
-        view.updateSelectDirectoryButton(true);
+        view.directory.updateSelectDirectoryButton(true);
       }
     });
 
     // 正在执行的测试计划名称变更 → 边框渐变动画
-    this.onModel(model, 'runningTestPlanName-changed', (planName) => {
-      view.setTestPlanRunning(planName, model.isRunning);
+    this.onModel('runningTestPlanName-changed', (planName) => {
+      view.testPlans.setTestPlanRunning(planName, model.isRunning);
     });
 
     // 正在执行的定时计划 ID 变更 → 边框渐变动画
-    this.onModel(model, 'runningScheduledPlanId-changed', (planId) => {
-      view.setScheduledPlanRunning(planId, model.isRunning);
+    this.onModel('runningScheduledPlanId-changed', (planId) => {
+      view.scheduledPlans.setScheduledPlanRunning(planId, model.isRunning);
     });
 
     // 选中目录变更
-    this.onModel(model, 'selectedDirectory-changed', (path) => {
+    this.onModel('selectedDirectory-changed', (path) => {
       const displayName = path ? path.split(/[\\/]/).pop() : '';
-      view.updateSelectedDirectory(path, displayName);
+      view.directory.updateSelectedDirectory(path, displayName);
     });
 
     // 选中测试文件变更（仅手动选择目录时重新加载标记）
-    this.onModel(model, 'selectedTestFiles-changed', () => {
+    this.onModel('selectedTestFiles-changed', () => {
       // 从计划选择文件时不重新加载标记（计划已有testTypes）
       if (!model.currentTestPlan) {
         // 无选中文件时显示占位，不读 pytest.ini 全部 marker
         const files = model.selectedTestFiles;
         if (!files || files.length === 0) {
-          view.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
+          view.testPlans.displayTestTypes([], window.i18n.t('testExecution.selectTestPlanFirstPlaceholder'), false);
           return;
         }
         // 从选中文件提取实际使用的 @pytest.mark.xxx
@@ -251,11 +235,11 @@ export class TestExecutionController {
     });
 
     // 当前标记（测试类型）变更
-    this.onModel(model, 'currentMarkers-changed', (markers) => {
+    this.onModel('currentMarkers-changed', (markers) => {
       const isPlanSelected = !!model.currentTestPlan;
       const planTestTypes = model.currentTestPlan?.testTypes || [];
       const preselected = planTestTypes.map((t) => (typeof t === 'string' ? t : t?.name || t));
-      view.displayTestTypes(
+      view.testPlans.displayTestTypes(
         markers,
         null,
         false,
@@ -268,19 +252,19 @@ export class TestExecutionController {
     });
 
     // 输出刷新（批量缓冲）
-    this.onModel(model, 'output-flushed', (bufferedItems) => {
+    this.onModel('output-flushed', (bufferedItems) => {
       for (const item of bufferedItems) {
-        view.appendOutputToDOM(item.text, item.isError);
+        view.output.appendOutputToDOM(item.text, item.isError);
       }
     });
 
     // 输出清除
-    this.onModel(model, 'output-cleared', () => {
-      view.clearOutputDisplay();
+    this.onModel('output-cleared', () => {
+      view.output.clearOutputDisplay();
     });
 
     // MVC: model 请求显示设备选择弹窗 → controller 调 view,结果回传 model
-    this.onModel(model, 'request-device-selection', async ({ mode, resolve, reject }) => {
+    this.onModel('request-device-selection', async ({ mode, resolve, reject }) => {
       try {
         const deviceId = await view.showDeviceSelection({ mode });
         resolve(deviceId);
@@ -294,41 +278,41 @@ export class TestExecutionController {
     // 与 isRunning-changed 驱动), view.updateProgress 死方法一并移除。
 
     // 循环进度变更
-    this.onModel(model, 'loop-progress-changed', ({ current, total }) => {
-      view.updateLoopProgress(current, total);
+    this.onModel('loop-progress-changed', ({ current, total }) => {
+      view.output.updateLoopProgress(current, total);
     });
 
     // 测试运行完成
     // R26 候选④: 词汇对齐 — model 发射的是 'run-complete' (自 MVC 重构起订阅名
     // 漂移为 'test-run-complete' 导致本处理器从未触发, 按钮复位仅靠
     // isRunning-changed 兜底; 契约测试 test_mvc_events_contract 锁定回归)
-    this.onModel(model, 'run-complete', () => {
-      view.updateRunButtonState(!!model.currentTestPlan, false);
-      view.updatePlanButtons(!!model.currentTestPlan, false);
-      view.updateViewReportButton(true);
+    this.onModel('run-complete', () => {
+      view.output.updateRunButtonState(!!model.currentTestPlan, false);
+      view.testPlans.updatePlanButtons(!!model.currentTestPlan, false);
+      view.output.updateViewReportButton(true);
     });
 
     // 报告模态框事件
-    this.onModel(model, 'show-report-modal', (testPlan) => {
-      view.openReportModal();
-      view.resetReportModalButtons();
-      view.setReportPlanName(testPlan?.name || '');
+    this.onModel('show-report-modal', (testPlan) => {
+      view.report.openReportModal();
+      view.report.resetReportModalButtons();
+      view.report.setReportPlanName(testPlan?.name || '');
       // 显示加载状态
-      view.showReportLoading();
+      view.report.showReportLoading();
     });
 
     // 定时计划整合报告弹窗事件
-    this.onModel(model, 'show-scheduled-report-modal', (scheduledPlan) => {
-      view.openReportModal();
-      view.resetReportModalButtons();
+    this.onModel('show-scheduled-report-modal', (scheduledPlan) => {
+      view.report.openReportModal();
+      view.report.resetReportModalButtons();
       // 标题: 定时计划名 + "报告历史" 后缀
       const title = `${scheduledPlan?.name || ''} ${window.i18n.t('reportModal.scheduledReportHistory')}`;
-      view.setReportPlanName(title);
-      view.showReportLoading();
+      view.report.setReportPlanName(title);
+      view.report.showReportLoading();
     });
 
-    this.onModel(model, 'report-runs-loaded', (runs) => {
-      view.renderReportRuns(
+    this.onModel('report-runs-loaded', (runs) => {
+      view.report.renderReportRuns(
         runs,
         null,
         (run) => {
@@ -346,12 +330,12 @@ export class TestExecutionController {
         }
       );
       // 初始禁用"打开"按钮（选择运行记录后启用）
-      view.enableViewReportButton(false);
+      view.report.enableViewReportButton(false);
     });
 
     // 定时计划整合报告分组渲染
-    this.onModel(model, 'scheduled-report-runs-loaded', (groups) => {
-      view.renderScheduledReportGroups(
+    this.onModel('scheduled-report-runs-loaded', (groups) => {
+      view.report.renderScheduledReportGroups(
         groups,
         (run) => {
           model.selectReportRun(run);
@@ -364,47 +348,47 @@ export class TestExecutionController {
             .catch((e) => console.error('[confirm] delete scheduled run failed:', e));
         }
       );
-      view.enableViewReportButton(false);
+      view.report.enableViewReportButton(false);
     });
 
-    this.onModel(model, 'report-runs-error', (errorMsg) => {
-      view.showReportError(errorMsg);
+    this.onModel('report-runs-error', (errorMsg) => {
+      view.report.showReportError(errorMsg);
     });
 
-    this.onModel(model, 'report-run-selected', () => {
-      view.enableViewReportButton(true);
+    this.onModel('report-run-selected', () => {
+      view.report.enableViewReportButton(true);
     });
 
-    this.onModel(model, 'report-run-deleted', () => {
+    this.onModel('report-run-deleted', () => {
       Toast.success(window.i18n.t('reportModal.deleteSuccess'));
-      view.enableViewReportButton(false);
+      view.report.enableViewReportButton(false);
     });
 
-    this.onModel(model, 'report-opened', () => {
-      view.closeReportModal();
-      view.resetReportModalButtons();
+    this.onModel('report-opened', () => {
+      view.report.closeReportModal();
+      view.report.resetReportModalButtons();
       Toast.success(window.i18n.t('python.pytestRunner.reportOpened'));
     });
 
-    this.onModel(model, 'report-open-failed', (error) => {
-      view.resetReportModalButtons();
+    this.onModel('report-open-failed', (error) => {
+      view.report.resetReportModalButtons();
       const reason = error?.message || window.i18n.t('python.pytestRunner.reportOpenFailed');
       Toast.error(window.i18n.t('python.pytestRunner.reportOpenFailed') + ': ' + reason);
     });
 
     // 通用错误
-    this.onModel(model, 'error', (err) => {
+    this.onModel('error', (err) => {
       const msg = typeof err === 'string' ? err : err?.error?.message || err?.message || err?.source || String(err);
-      view.showError(msg);
+      view.output.showError(msg);
     });
 
     // 编辑测试计划弹窗
-    this.onModel(model, 'show-edit-plan-modal', async (plan) => {
-      view.openPlanModal();
-      view.setPlanModalTitle(window.i18n.t('testExecution.editTestPlan'));
+    this.onModel('show-edit-plan-modal', async (plan) => {
+      view.planEditor.openPlanModal();
+      view.planEditor.setPlanModalTitle(window.i18n.t('testExecution.editTestPlan'));
       // 先扫描并渲染文件列表（传入编辑设备按钮回调）
       const files = await this.model.scanTestFiles();
-      await view.renderModalTestFiles(
+      await view.planEditor.renderModalTestFiles(
         files || [],
         plan.testFiles || [],
         (file, checked) => {
@@ -418,36 +402,36 @@ export class TestExecutionController {
         (fileName) => this.model.getTestCase(fileName)
       );
       // 预选表单字段（名称、描述、循环等）+ 按钮切换为更新模式
-      view.preselectModalItems(plan);
+      view.planEditor.preselectModalItems(plan);
       // 从计划文件提取 markers 并渲染测试类型，预选 plan.testTypes
-      const selectedFiles = view.getModalSelectedTestFiles();
+      const selectedFiles = view.planEditor.getModalSelectedTestFiles();
       if (selectedFiles.length > 0) {
         const markers = await this.model.extractMarkersFromFiles(selectedFiles);
-        view.renderModalTestTypes(markers, plan.testTypes || [], (type, checked) => {
+        view.planEditor.renderModalTestTypes(markers, plan.testTypes || [], (type, checked) => {
           // 类型选择变更回调
         });
       } else {
-        view.renderModalTestTypesPlaceholder();
+        view.planEditor.renderModalTestTypesPlaceholder();
       }
     });
 
     // 编辑定时计划弹窗
-    this.onModel(model, 'show-edit-scheduled-plan-modal', (plan) => {
+    this.onModel('show-edit-scheduled-plan-modal', (plan) => {
       // 设置弹窗标题
-      view.setScheduledPlanModalTitle(
+      view.scheduledPlans.setScheduledPlanModalTitle(
         window.i18n.t('scheduledPlan.editTitle', {
           defaultValue: '编辑定时计划',
         })
       );
 
       // 填充定时计划表单数据（ISO 时间 → "YYYY-MM-DD HH:mm"）
-      view.fillScheduledPlanForm({
+      view.scheduledPlans.fillScheduledPlanForm({
         name: plan.name || '',
         scheduledTime: plan.scheduledTime,
       });
 
       // 显示/隐藏按钮：编辑模式显示更新按钮
-      view.setScheduledPlanModalMode('edit');
+      view.scheduledPlans.setScheduledPlanModalMode('edit');
 
       // 渲染测试计划列表并预选
       // plan.testPlans 可能是 ID 字符串数组 ["id1","id2"] 或对象数组 [{id,name}]
@@ -456,24 +440,23 @@ export class TestExecutionController {
         selectedPlanIds = plan.testPlans.map((p) => (typeof p === 'string' ? p : p.id));
       }
       const plans = model.testPlans;
-      view.renderScheduledPlanTestPlansList(plans, selectedPlanIds, (planId, checked) => {
+      view.scheduledPlans.renderScheduledPlanTestPlansList(plans, selectedPlanIds, (planId, checked) => {
         // checkbox 变更回调
       });
 
-      view.openScheduledPlanModal();
+      view.scheduledPlans.openScheduledPlanModal();
     });
 
     // 定时计划弹窗的测试计划列表
-    this.onModel(model, 'test-plans-for-scheduled-modal', (plans) => {
-      view.renderScheduledPlanTestPlansList(plans, [], () => {});
+    this.onModel('test-plans-for-scheduled-modal', (plans) => {
+      view.scheduledPlans.renderScheduledPlanTestPlansList(plans, [], () => {});
     });
 
     // 编辑设备连接标识弹窗
     this.onModel(
-      model,
       'show-edit-device-id-modal',
       ({ fileName, filePath, deviceName, platformVersion, blePort, isAndroid, hasBleSteps }) => {
-        view.openEditDeviceIdModal({
+        view.planEditor.openEditDeviceIdModal({
           deviceName,
           platformVersion,
           blePort,
@@ -484,23 +467,16 @@ export class TestExecutionController {
     );
 
     // 运行警告（设备未配置等）
-    this.onModel(model, 'run-warning', ({ message }) => {
+    this.onModel('run-warning', ({ message }) => {
       Toast.warning(message);
     });
-  }
-
-  // ─── 辅助方法（Model 事件） ──────────────────────────────
-
-  onModel(emitter, event, handler) {
-    const unsub = emitter.on(event, handler);
-    this.cleanups.push(unsub);
   }
 
   // ═════════════════════════════════════════════════════════════════
   // ─── DOM 事件 + IPC 事件绑定（原 controllerDomBindingMixin） ──────
   // ═════════════════════════════════════════════════════════════════
 
-  bindUserActions() {
+  bindDomEvents() {
     // ── 目录选择 ─────────────────────────────────────────────
     this.addAction('#select-directory-btn', () => this.handleSelectDirectory());
 
@@ -515,27 +491,27 @@ export class TestExecutionController {
     this.addAction('#new-plan-btn', () => this.handleShowNewPlanModal());
     this.addAction('#edit-plan-btn', () => this.handleEditTestPlan());
     this.addAction('#delete-plan-btn', () => this.handleDeleteTestPlan());
-    this.addAction('#modal-close-btn', () => this.view.closePlanModal());
-    this.addAction('#modal-cancel-btn', () => this.view.closePlanModal());
+    this.addAction('#modal-close-btn', () => this.view.planEditor.closePlanModal());
+    this.addAction('#modal-cancel-btn', () => this.view.planEditor.closePlanModal());
     this.addAction('#update-plan-btn', () => this.handleUpdateTestPlan());
 
     // 测试计划表单提交
-    this.cleanups.push(this.view.bindTestPlanFormSubmit(() => this.handleSaveTestPlan()));
+    this.bindElement(this.view.planEditor.bindTestPlanFormSubmit(() => this.handleSaveTestPlan()));
 
     // ── 定时计划 CRUD ────────────────────────────────────────
     this.addAction('#new-scheduled-plan-btn', () => this.handleShowNewScheduledPlanModal());
     this.addAction('#edit-scheduled-plan-btn', () => this.handleEditScheduledPlan());
     this.addAction('#delete-scheduled-plan-btn', () => this.handleDeleteScheduledPlan());
-    this.addAction('#scheduled-plan-modal-close-btn', () => this.view.closeScheduledPlanModal());
-    this.addAction('#scheduled-plan-cancel-btn', () => this.view.closeScheduledPlanModal());
+    this.addAction('#scheduled-plan-modal-close-btn', () => this.view.scheduledPlans.closeScheduledPlanModal());
+    this.addAction('#scheduled-plan-cancel-btn', () => this.view.scheduledPlans.closeScheduledPlanModal());
     this.addAction('#update-scheduled-plan-btn', () => this.handleUpdateScheduledPlan());
 
     // 定时计划表单提交
-    this.cleanups.push(this.view.bindScheduledPlanFormSubmit(() => this.handleSaveScheduledPlan()));
+    this.bindElement(this.view.scheduledPlans.bindScheduledPlanFormSubmit(() => this.handleSaveScheduledPlan()));
 
     // ── 报告弹窗 ─────────────────────────────────────────────
-    this.addAction('#report-modal-close-btn', () => this.view.closeReportModal());
-    this.addAction('#report-modal-cancel-btn', () => this.view.closeReportModal());
+    this.addAction('#report-modal-close-btn', () => this.view.report.closeReportModal());
+    this.addAction('#report-modal-cancel-btn', () => this.view.report.closeReportModal());
     this.addAction('#report-modal-open-btn', () => this.model.openSelectedReport(this.model.currentTestPlan));
 
     // 全局确认弹窗按钮由 settings tab 绑定 (document 级事件委托, 所有 tab 共享)
@@ -543,28 +519,28 @@ export class TestExecutionController {
 
     // ── 编辑设备连接标识弹窗 ─────────────────────────────────
     // 使用 addEventListener 直接绑定（避免和 android-connection controller 的 Action.bind 冲突）
-    this.cleanups.push(
-      this.view.bindEditDeviceModalButtons({
-        onClose: () => this.view.closeEditDeviceIdModal(),
-        onCancel: () => this.view.closeEditDeviceIdModal(),
+    this.bindElement(
+      this.view.planEditor.bindEditDeviceModalButtons({
+        onClose: () => this.view.planEditor.closeEditDeviceIdModal(),
+        onCancel: () => this.view.planEditor.closeEditDeviceIdModal(),
         onConfirm: () => this.handleConfirmEditDeviceId(),
         onManageDevice: async () => {
           // 保存当前弹窗中的蓝牙端口数据
-          const currentData = this.view.getEditDeviceIdFormData();
+          const currentData = this.view.planEditor.getEditDeviceIdFormData();
           this._editDeviceBlePortBackup = currentData.blePort;
-          this._editDeviceHasBleBackup = this.view.isBleMockPortGroupVisible();
+          this._editDeviceHasBleBackup = this.view.planEditor.isBleMockPortGroupVisible();
 
           // 先关闭编辑设备弹窗（解决z-index问题）
-          this.view.closeEditDeviceIdModal();
+          this.view.planEditor.closeEditDeviceIdModal();
 
           const result = await this.model.selectDeviceForEdit();
           // 重新打开编辑弹窗
-          this.view.openEditDeviceIdModal({
+          this.view.planEditor.openEditDeviceIdModal({
             blePort: this._editDeviceBlePortBackup || '',
             hasBleSteps: this._editDeviceHasBleBackup,
           });
           if (result) {
-            this.view.fillEditDeviceIdFields(result);
+            this.view.planEditor.fillEditDeviceIdFields(result);
           }
         },
         onManagePort: async () => {
@@ -575,50 +551,53 @@ export class TestExecutionController {
     );
 
     // ── 端口管理弹窗按钮（android-connection 可能延迟初始化，需独立绑定） ──
-    this.cleanups.push(
-      this.view.bindPortModalButtons({
+    this.bindElement(
+      this.view.portModal.bindPortModalButtons({
         onClose: () => window.__XKAT_MODALS__?.port?.close(),
         onCancel: () => window.__XKAT_MODALS__?.port?.close(),
         onConfirm: () => this.handleConfirmPortSelection(),
       })
     );
+
+    // ── IPC 订阅 (R29 C2: 经 #ipc 接缝, 生产 = window.electronAPI) ──
+    this.bindIpcEvents();
   }
 
   bindIpcEvents() {
     // 测试输出
-    if (window.electronAPI?.onTestOutput) {
-      const unsub = window.electronAPI.onTestOutput((data) => {
+    if (this.#ipc?.onTestOutput) {
+      const unsub = this.#ipc.onTestOutput((data) => {
         // 清理 ANSI 转义码和 \r 字符
         const cleaned = typeof data === 'string' ? data.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '') : data;
         this.model.appendOutput(cleaned);
       });
-      if (typeof unsub === 'function') this.cleanups.push(unsub);
+      if (typeof unsub === 'function') this.bindElement(unsub);
     }
 
     // 测试错误输出
-    if (window.electronAPI?.onTestError) {
-      const unsub = window.electronAPI.onTestError((data) => {
+    if (this.#ipc?.onTestError) {
+      const unsub = this.#ipc.onTestError((data) => {
         // 清理 ANSI 转义码和 \r 字符
         const cleaned = typeof data === 'string' ? data.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '') : data;
         this.model.appendError(cleaned);
       });
-      if (typeof unsub === 'function') this.cleanups.push(unsub);
+      if (typeof unsub === 'function') this.bindElement(unsub);
     }
 
     // 定时计划触发执行
-    if (window.electronAPI?.onScheduledTestStart) {
-      const unsub = window.electronAPI.onScheduledTestStart((data) => {
+    if (this.#ipc?.onScheduledTestStart) {
+      const unsub = this.#ipc.onScheduledTestStart((data) => {
         this.model.handleScheduledTestStart(data);
       });
-      if (typeof unsub === 'function') this.cleanups.push(unsub);
+      if (typeof unsub === 'function') this.bindElement(unsub);
     }
 
     // 定时计划过期
-    if (window.electronAPI?.onScheduledPlanExpired) {
-      const unsub = window.electronAPI.onScheduledPlanExpired((data) => {
+    if (this.#ipc?.onScheduledPlanExpired) {
+      const unsub = this.#ipc.onScheduledPlanExpired((data) => {
         this.model.handleScheduledPlanExpired(data);
       });
-      if (typeof unsub === 'function') this.cleanups.push(unsub);
+      if (typeof unsub === 'function') this.bindElement(unsub);
     }
   }
 
@@ -626,7 +605,7 @@ export class TestExecutionController {
 
   addAction(selector, handler) {
     const unbind = Action.bind(selector, 'click', handler);
-    this.cleanups.push(unbind);
+    this.bindElement(unbind);
   }
 
   // ═════════════════════════════════════════════════════════════════
@@ -664,14 +643,14 @@ export class TestExecutionController {
 
   async handleOpenXkatFolder() {
     try {
-      const result = await window.electronAPI?.getDataPath?.();
+      const result = await this.#ipc?.getDataPath?.();
       const dataPath = result?.currentPath || (typeof result === 'string' ? result : '');
       if (dataPath) {
         // P1 修复: 文件/目录打开走 openPath (shell.openPath), 不走 openExternal + file://。
         // openExternal 现强制 https: + 白名单 host, file:// 会被拒绝。
         const normalized = dataPath.replace(/\\/g, '/').replace(/\/$/, '');
         const logsPath = `${normalized}/logs`;
-        const openResult = await window.electronAPI?.openPath?.(logsPath);
+        const openResult = await this.#ipc?.openPath?.(logsPath);
         if (openResult && openResult.success === false) {
           Toast.error(window.i18n.t('testExecution.openFolderFailed'));
           return;
@@ -687,13 +666,13 @@ export class TestExecutionController {
   }
 
   async handleShowNewPlanModal() {
-    this.view.openPlanModal();
+    this.view.planEditor.openPlanModal();
     // 重置弹窗为"新建"模式：标题 + 清空表单 + 显示保存按钮、隐藏更新按钮
-    this.view.setPlanModalTitle(window.i18n.t('testExecution.newTestPlan'));
-    this.view.resetPlanModalForNew();
+    this.view.planEditor.setPlanModalTitle(window.i18n.t('testExecution.newTestPlan'));
+    this.view.planEditor.resetPlanModalForNew();
     const files = await this.model.scanTestFiles();
     // 初始渲染文件列表（无选中）和测试类型占位符（未选文件时提示）
-    await this.view.renderModalTestFiles(
+    await this.view.planEditor.renderModalTestFiles(
       files || [],
       [],
       (file, checked) => {
@@ -706,7 +685,7 @@ export class TestExecutionController {
       },
       (fileName) => this.model.getTestCase(fileName)
     );
-    this.view.renderModalTestTypesPlaceholder();
+    this.view.planEditor.renderModalTestTypesPlaceholder();
   }
 
   /**
@@ -714,15 +693,15 @@ export class TestExecutionController {
    */
   async refreshModalTestTypes() {
     try {
-      const selectedFiles = this.view.getModalSelectedTestFiles();
+      const selectedFiles = this.view.planEditor.getModalSelectedTestFiles();
       if (selectedFiles.length === 0) {
-        this.view.renderModalTestTypesPlaceholder();
+        this.view.planEditor.renderModalTestTypesPlaceholder();
         return;
       }
       const markers = await this.model.extractMarkersFromFiles(selectedFiles);
       // 保留当前已选中的测试类型
-      const previouslySelected = this.view.getModalSelectedTestTypes();
-      this.view.renderModalTestTypes(markers, previouslySelected, (type, checked) => {
+      const previouslySelected = this.view.planEditor.getModalSelectedTestTypes();
+      this.view.planEditor.renderModalTestTypes(markers, previouslySelected, (type, checked) => {
         // 类型选择变更回调（无需重新提取）
       });
     } catch (error) {
@@ -737,17 +716,17 @@ export class TestExecutionController {
   }
 
   async handleSaveTestPlan() {
-    const planData = this.view.collectPlanFormData();
+    const planData = this.view.planEditor.collectPlanFormData();
     await this.model.saveTestPlan(planData);
-    this.view.closePlanModal();
+    this.view.planEditor.closePlanModal();
     await this.model.loadTestPlans();
   }
 
   async handleUpdateTestPlan() {
     if (!this.model.currentTestPlan) return;
-    const planData = this.view.collectPlanFormData();
+    const planData = this.view.planEditor.collectPlanFormData();
     await this.model.updateTestPlan(this.model.currentTestPlan.id, planData);
-    this.view.closePlanModal();
+    this.view.planEditor.closePlanModal();
     await this.model.loadTestPlans();
   }
 
@@ -769,11 +748,13 @@ export class TestExecutionController {
 
   async handleShowNewScheduledPlanModal() {
     // 重置弹窗状态
-    this.view.setScheduledPlanModalTitle(window.i18n.t('scheduledPlan.newTitle', { defaultValue: '新建定时计划' }));
-    this.view.fillScheduledPlanForm({});
-    this.view.setScheduledPlanModalMode('new');
+    this.view.scheduledPlans.setScheduledPlanModalTitle(
+      window.i18n.t('scheduledPlan.newTitle', { defaultValue: '新建定时计划' })
+    );
+    this.view.scheduledPlans.fillScheduledPlanForm({});
+    this.view.scheduledPlans.setScheduledPlanModalMode('new');
 
-    this.view.openScheduledPlanModal();
+    this.view.scheduledPlans.openScheduledPlanModal();
     await this.model.loadTestPlansForScheduledModal();
   }
 
@@ -783,7 +764,7 @@ export class TestExecutionController {
   }
 
   async handleSaveScheduledPlan() {
-    const formData = this.view.collectScheduledPlanFormData();
+    const formData = this.view.scheduledPlans.collectScheduledPlanFormData();
 
     // 将 scheduledTime 从 "YYYY-MM-DD HH:mm" 转换为 ISO 格式
     let scheduledTime = null;
@@ -814,13 +795,13 @@ export class TestExecutionController {
       if (!override) return;
     }
     await this.model.saveScheduledPlan(planData);
-    this.view.closeScheduledPlanModal();
+    this.view.scheduledPlans.closeScheduledPlanModal();
     await this.model.loadScheduledPlans();
   }
 
   async handleUpdateScheduledPlan() {
     if (!this.model.currentScheduledPlan) return;
-    const formData = this.view.collectScheduledPlanFormData();
+    const formData = this.view.scheduledPlans.collectScheduledPlanFormData();
     const currentPlan = this.model.currentScheduledPlan;
 
     // 将 scheduledTime 从 "YYYY-MM-DD HH:mm" 转换为 ISO 格式
@@ -870,7 +851,7 @@ export class TestExecutionController {
     }
 
     await this.model.updateScheduledPlan(currentPlan.id, planData);
-    this.view.closeScheduledPlanModal();
+    this.view.scheduledPlans.closeScheduledPlanModal();
     await this.model.loadScheduledPlans();
   }
 
@@ -912,34 +893,34 @@ export class TestExecutionController {
    */
   async handleShowPortModal() {
     window.__XKAT_MODALS__?.port?.open();
-    this.view.showPortScanningState();
+    this.view.portModal.showPortScanningState();
 
     try {
       // wrapper 已处理 IPC 失败,错误由外层 catch 接
-      const result = await window.electronAPI.getSerialPorts();
+      const result = await this.#ipc.getSerialPorts();
       const ports = result?.data || [];
 
       if (ports.length > 0) {
-        this.view.renderPortList(ports, () => {});
+        this.view.portModal.renderPortList(ports, () => {});
       } else {
-        this.view.renderPortListEmpty();
+        this.view.portModal.renderPortListEmpty();
       }
     } catch (error) {
       console.error('获取串口列表失败:', error);
-      this.view.renderPortListError();
+      this.view.portModal.renderPortListError();
     }
   }
 
   /** 确认端口选择 → 回填到蓝牙端口输入框 */
   handleConfirmPortSelection() {
-    const portId = this.view.getSelectedPortId();
+    const portId = this.view.portModal.getSelectedPortId();
     if (!portId) return;
-    this.view.setBlePortInput(portId);
+    this.view.planEditor.setBlePortInput(portId);
     window.__XKAT_MODALS__?.port?.close();
   }
 
   async handleConfirmEditDeviceId() {
-    const { deviceName, platformVersion, blePort } = this.view.getEditDeviceIdFormData();
+    const { deviceName, platformVersion, blePort } = this.view.planEditor.getEditDeviceIdFormData();
 
     if (!deviceName) {
       Toast.error(
@@ -961,13 +942,13 @@ export class TestExecutionController {
     }
 
     await this.model.confirmEditDeviceId(deviceName, platformVersion, blePort);
-    this.view.closeEditDeviceIdModal();
+    this.view.planEditor.closeEditDeviceIdModal();
 
     // 刷新测试计划弹窗中的文件列表（更新设备信息显示）
     // 新建计划场景下 currentTestPlan 为 null,需用 view 当前选中文件回填
-    const selectedFiles = this.view.getModalSelectedTestFiles();
+    const selectedFiles = this.view.planEditor.getModalSelectedTestFiles();
     const files = await this.model.scanTestFiles();
-    await this.view.renderModalTestFiles(
+    await this.view.planEditor.renderModalTestFiles(
       files || [],
       selectedFiles,
       (file, checked) => {

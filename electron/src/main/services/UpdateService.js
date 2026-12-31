@@ -1,7 +1,8 @@
 // UpdateService — 自动更新深模块。
 //
-// 藏 5 类副作用 (HTTP×2 + fs + spawn + app.quit) + 60+ 行错误分类 + 构造期 I/O + 进度/速度计算。
-// 5 factory-or-default (对称 I18nService.js 3-factory + PagePackageService.js 2-factory)。
+// 藏 5 类副作用 (HTTP×2 + fs + spawn + app.quit) + 60+ 行错误分类 + 构造期 I/O。
+// 下载会话 (进度/速度/取消归因/完整性) 在 services/update/DownloadSession.js (R29 C1 深模块)。
+// factory-or-default (对称 I18nService.js 3-factory + PagePackageService.js 2-factory)。
 //
 // 生产: new UpdateService(versionService, userDataService)  # 2 参, opts 默认 {}
 // 测试: new UpdateService(versionService, userDataService, { updateSourceFactory: fake, ... })
@@ -10,7 +11,7 @@
 //   _ensureInitialized()        — 懒初始化 (首次 downloadUpdate 触发 ensureDir + cleanupOldUpdates)
 //   _cleanupOldUpdates()        — 清理旧 .exe 文件 (经 fileSystem factory)
 //   checkForUpdate()            — updateSource.fetchLatestRelease → versionComparator → 提取 asset
-//   downloadUpdate()            — 懒初始化 + fileSystem.exists 快路径 + downloadStrategy.download
+//   downloadUpdate()            — 懒初始化 + fileSystem.exists 快路径 + 新建 DownloadSession 执行下载
 //   installUpdate()             — fileSystem.exists 检查 + installStrategy.install
 //   deleteUpdateFile()          — fileSystem.exists + fileSystem.unlink
 
@@ -21,13 +22,41 @@ const crypto = require('crypto');
 const { app } = require('electron');
 const { spawn } = require('child_process');
 const { ensureDirectoryExists } = require('../utils/pathHelper');
-const { IPC_CHANNELS, UPDATE_DOWNLOAD_STATE } = require('../../shared/constants');
+const { UPDATE_DOWNLOAD_STATE } = require('../../shared/constants');
 const { compareVersions, normalizeVersionTag } = require('../utils/versionCompare');
 const { isPathInside } = require('../utils/pathGuard');
+const { DownloadSession, calcProgressPercent } = require('./update/DownloadSession');
+const { buildFetchDispatcher, defaultStreamSourceFactory } = require('./update/streamSource');
 
 const GITHUB_OWNER = 'RingOnTheWay';
 const GITHUB_REPO = 'XKAutoTester';
 const GITHUB_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
+
+// ── R30: 本地更新回环 (dev-only) ─────────────────────────────────
+// XKAT_UPDATE_FEED 指向本地 mock 更新源 (scripts/update-feed-server.js) 时,
+// 检查更新与下载全部改走该源 —— 免打包免发版即可验证整条更新链路。
+// 安全门: 默认仅开发模式 (app.isPackaged === false) 生效;
+// 打包产物需额外显式设置 XKAT_UPDATE_FEED_ALLOW_PACKAGED=1 (双开关, 供本地验证打包产物;
+// 发布给用户的机器不会带这两个变量, 行为与现状一致)。
+/**
+ * @returns {string|null} 归一化后的 feed 基址 (无尾斜杠); 未启用/非法时 null
+ */
+function resolveDevUpdateFeed() {
+  const raw = process.env.XKAT_UPDATE_FEED;
+  if (!raw) return null;
+  try {
+    if (app.isPackaged && process.env.XKAT_UPDATE_FEED_ALLOW_PACKAGED !== '1') return null;
+  } catch {
+    return null;
+  }
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
 
 // ── module-level 纯函数 (对称 I18nService default factory 模式) ──
 // (compareVersions 已抽取至 utils/versionCompare, 见文件头部 import)
@@ -173,17 +202,6 @@ function normalizeUpdateError(error) {
  * @param {string} [fileName] - asset 文件名 (可选, 多 asset 时按名匹配)
  * @returns {string|null} 64位小写 hex hash, 未找到返 null
  */
-/**
- * R27: 下载进度百分比 (1 位小数, 0.0 → 0.1 → ... 平滑; 整数会 0.0 直接跳 1.0)
- * @param {number} downloaded - 已下载字节
- * @param {number} total - 总字节 (0/未知 → 0)
- * @returns {number} 0~100 一位小数
- */
-function calcProgressPercent(downloaded, total) {
-  if (!total || total <= 0) return 0;
-  return Math.min(Math.round((downloaded / total) * 1000) / 10, 100);
-}
-
 function parseSha256FromBody(body, fileName) {
   if (typeof body !== 'string' || body.length === 0) return null;
 
@@ -223,7 +241,7 @@ async function computeFileSha256(filePath) {
   });
 }
 
-// ── 5 默认 factory (factory-or-default, 对称 I18nService 3-factory + PagePackageService 2-factory) ──
+// ── 默认 factory (factory-or-default, 对称 I18nService 3-factory + PagePackageService 2-factory) ──
 
 const defaultFileSystemFactory = () => ({
   ensureDir: (dir) => ensureDirectoryExists(dir),
@@ -234,31 +252,20 @@ const defaultFileSystemFactory = () => ({
   createWriteStream: (p) => fs.createWriteStream(p),
 });
 
-// R25: axios → Node 22 全局 fetch + undici Agent (allowInsecureSSL 场景跳过证书校验)。
-// 消除 axios 漏洞链 (npm audit 10 条 advisory: formDataToJSON 递归 DoS / 原型污染 / NO_PROXY 绕过等)。
-// undici 随 electron 依赖安装, fetch 的 dispatcher 选项接受 undici Agent (不兼容 https.Agent)。
-const { Agent: UndiciAgent } = require('undici');
+// R25: axios → Node 22 全局 fetch + undici Agent — buildFetchDispatcher 移至
+// services/update/streamSource.js (check 与 download 两条 HTTP 路径共用)。
 
-/** 构建 fetch dispatcher: allowInsecureSSL 时跳过证书校验, 否则 undefined (默认校验) */
-/**
- * R26 P3-1: httpsAgent 参数语义 — fetch 化后仅作"是否跳过证书校验"布尔开关
- * (原 https.Agent 类型不兼容 fetch dispatcher, 由 undici Agent 承担实际连接)。
- * @param {object|undefined} httpsAgent - 非空 = allowInsecureSSL (跳过证书校验)
- * @returns {import('undici').Agent|undefined}
- */
-function buildFetchDispatcher(httpsAgent) {
-  return httpsAgent ? new UndiciAgent({ connect: { rejectUnauthorized: false } }) : undefined;
-}
-
-const defaultUpdateSourceFactory = (httpsAgent) => ({
+const defaultUpdateSourceFactory = (httpsAgent, feedBaseUrl = null) => ({
   async fetchLatestRelease() {
     const dispatcher = buildFetchDispatcher(httpsAgent);
+    // R30: dev-feed 模式改请求本地源 (GitHub 同构 JSON); 生产恒为 GitHub API
+    const apiUrl = feedBaseUrl ? `${feedBaseUrl}/releases` : GITHUB_API_URL;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15000);
       let response;
       try {
-        response = await fetch(GITHUB_API_URL, {
+        response = await fetch(apiUrl, {
           headers: {
             Accept: 'application/vnd.github.v3+json',
             'User-Agent': 'XKAutoTester-Update-Checker',
@@ -285,163 +292,8 @@ const defaultUpdateSourceFactory = (httpsAgent) => ({
   },
 });
 
-const defaultDownloadStrategyFactory = (httpsAgent) => ({
-  async download(downloadUrl, filePath, eventSender) {
-    const dispatcher = buildFetchDispatcher(httpsAgent);
-    const headers = {
-      Accept: 'application/octet-stream',
-      'User-Agent': 'XKAutoTester-Update-Checker',
-    };
-    // 公开 repo 下载不需 token；env 配置 token 时携带以提升 GitHub API 速率限制
-    const githubToken = process.env.GITHUB_TOKEN;
-    if (githubToken) {
-      headers['Authorization'] = `Bearer ${githubToken}`;
-    }
-
-    const controller = new AbortController();
-    // R27: 保存活跃下载控制器 — UI 取消 (cancelDownload) 可 abort; 完成/失败/超时后清引用
-    this._activeDownloadController = controller;
-    // 权威词汇: 取消请求过即任何错误归 cancelled — 防 abort 竞态 (初始 fetch/流错误在
-    // abort 信号生效前 reject) 导致渲染层 catch 弹红 toast + 取消成功 toast 双弹 (ADR-0001)。
-    this._cancelled = false;
-    const timer = setTimeout(() => controller.abort(), 300000);
-    let response;
-    try {
-      response = await fetch(downloadUrl, {
-        headers,
-        signal: controller.signal,
-        ...(dispatcher ? { dispatcher } : {}),
-      });
-    } catch (err) {
-      clearTimeout(timer);
-      if (this._cancelled || (err && err.name === 'AbortError')) {
-        return { success: false, state: UPDATE_DOWNLOAD_STATE.CANCELLED, message: 'Download cancelled' };
-      }
-      throw err;
-    }
-    if (!response.ok || !response.body) {
-      clearTimeout(timer);
-      throw new Error(`下载请求失败: HTTP ${response.status}`);
-    }
-
-    const totalLength = parseInt(response.headers.get('content-length') || '0', 10);
-    let downloadedLength = 0;
-    let lastReportedPercent = -1;
-    let lastSpeedTime = Date.now();
-    let lastSpeedDownloaded = 0;
-    let currentSpeed = 0;
-
-    const writer = fs.createWriteStream(filePath);
-
-    const sendProgress = () => {
-      if (!eventSender) return;
-      try {
-        eventSender.send(IPC_CHANNELS.ON_DOWNLOAD_PROGRESS, {
-          // R27: 保留 1 位小数进度 (0.0 → 0.1 → ... 平滑), 整数会 0.0 直接跳 1.0
-          percent: calcProgressPercent(downloadedLength, totalLength),
-          downloaded: downloadedLength,
-          total: totalLength,
-          speed: currentSpeed,
-        });
-      } catch (e) {}
-    };
-
-    const speedInterval = setInterval(() => {
-      const now = Date.now();
-      const elapsed = (now - lastSpeedTime) / 1000;
-      currentSpeed = elapsed > 0 ? (downloadedLength - lastSpeedDownloaded) / elapsed : 0;
-      lastSpeedTime = now;
-      lastSpeedDownloaded = downloadedLength;
-      sendProgress();
-    }, 1000);
-
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearInterval(speedInterval);
-        clearTimeout(timer);
-        if (this._activeDownloadController === controller) {
-          this._activeDownloadController = null;
-        }
-      };
-
-      (async () => {
-        try {
-          const reader = response.body.getReader();
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!writer.write(Buffer.from(value))) {
-              await new Promise((r) => writer.once('drain', r));
-            }
-            downloadedLength += value.length;
-            if (totalLength > 0 && eventSender) {
-              const percent = calcProgressPercent(downloadedLength, totalLength);
-              if (percent !== lastReportedPercent) {
-                lastReportedPercent = percent;
-                sendProgress();
-              }
-            }
-          }
-          writer.end();
-          await new Promise((r) => writer.once('finish', r));
-          // 下载完整性校验: 防下载不完整的 .exe 被执行
-          if (totalLength > 0 && downloadedLength !== totalLength) {
-            try {
-              fs.unlinkSync(filePath);
-            } catch (e) {}
-            reject(new Error(`下载不完整: 预期 ${totalLength} 字节, 实际 ${downloadedLength} 字节`));
-            return;
-          }
-          cleanup();
-          resolve({ success: true, filePath, message: 'Download completed' });
-        } catch (err) {
-          cleanup();
-          try {
-            fs.unlinkSync(filePath);
-          } catch (e) {}
-          // 权威词汇: 用户/超时取消 (abort) 或已请求过取消 → 归为"已取消"结果而非下载失败, 渲染层不弹失败提示
-          if (err && (err.name === 'AbortError' || this._cancelled)) {
-            resolve({ success: false, state: UPDATE_DOWNLOAD_STATE.CANCELLED, message: 'Download cancelled' });
-            return;
-          }
-          reject(err);
-        }
-      })();
-
-      writer.on('error', (err) => {
-        cleanup();
-        try {
-          fs.unlinkSync(filePath);
-        } catch (e) {}
-        // 权威词汇: 已 abort 或已请求取消 → 忽略 writer error (promise 已结算, 无需二次 reject),
-        // 防 abort 副产物 (ERR_STREAM_*) 在 abort 信号生效前的窗口内 reject → 渲染层双 toast。
-        if (controller.signal.aborted || this._cancelled) {
-          return;
-        }
-        reject(err);
-      });
-    });
-  },
-
-  /**
-   * 取消进行中的更新下载 (UI 取消/叉掉) — abort 流 + 临时文件由 download catch 清理
-   * 无活跃下载视为"已无下载"幂等成功 (下载已完成/失败后取消不报错打扰 UI):
-   * state = 'cancelled' (真实中止) | 'no_active' (无活跃下载)
-   */
-  cancelDownload() {
-    // 权威词汇: 先置取消旗再 abort — 保证 abort 竞态期间任何流/连接错误都归 cancelled 而非 reject
-    this._cancelled = true;
-    if (this._activeDownloadController) {
-      try {
-        this._activeDownloadController.abort();
-      } catch (e) {
-        /* ignore */
-      }
-      return { success: true, state: UPDATE_DOWNLOAD_STATE.CANCELLED, message: 'Download cancellation requested' };
-    }
-    return { success: true, state: UPDATE_DOWNLOAD_STATE.NO_ACTIVE, message: 'No active download' };
-  },
-});
+// DownloadSession 默认工厂: 每次下载由 UpdateService 传入 deps 新建会话 (单次使用)
+const defaultDownloadSessionFactory = (deps) => new DownloadSession(deps);
 
 const defaultInstallStrategyFactory = () => ({
   async install(filePath) {
@@ -449,6 +301,10 @@ const defaultInstallStrategyFactory = () => ({
     const detached = spawn(filePath, ['--force-run'], {
       detached: true,
       stdio: 'ignore',
+    });
+    // R30: 防未处理 'error' 事件 (损坏/非可执行文件时 ChildProcess error 无监听会抛未捕获异常)
+    detached.on('error', (err) => {
+      console.error('[UpdateService] installer spawn failed:', err && err.message);
     });
     detached.unref();
     setTimeout(() => {
@@ -470,8 +326,10 @@ class UpdateService {
    * @param {Object} versionService
    * @param {Object} userDataService
    * @param {Object} [opts] - factory-or-default (全可选, 生产不传)
-   * @param {Function} [opts.updateSourceFactory] - 默认包装 axios.get + 错误分类
-   * @param {Function} [opts.downloadStrategyFactory] - 默认包装 axios stream + 进度/速度 + eventSender
+   * @param {Function} [opts.updateSourceFactory] - 默认包装 fetch + 错误分类
+   * @param {Function} [opts.streamSourceFactory] - 默认包装 fetch 流 (DownloadSession.openStream 生产 adapter)
+   * @param {Function} [opts.downloadSessionFactory] - 默认 new DownloadSession(deps); 测试注入 fake 会话
+   * @param {number} [opts.downloadTimeoutMs] - 下载超时 (默认 300000, abort → 归 cancelled)
    * @param {Function} [opts.installStrategyFactory] - 默认包装 spawn + app.quit
    * @param {Function} [opts.fileSystemFactory] - 默认包装 fs 5 方法 + ensureDirectoryExists
    * @param {Function} [opts.versionComparator] - 默认 module-level compareVersions
@@ -483,19 +341,32 @@ class UpdateService {
     this.updateDir = path.join(userDataService.getUserConfigPath(), 'updates');
     this._initialized = false; // 懒初始化 flag (对称 I18nService.initialized)
     this._updateSourceFactory = opts.updateSourceFactory || defaultUpdateSourceFactory;
-    this._downloadStrategyFactory = opts.downloadStrategyFactory || defaultDownloadStrategyFactory;
+    this._streamSourceFactory = opts.streamSourceFactory || defaultStreamSourceFactory;
+    this._downloadSessionFactory = opts.downloadSessionFactory || defaultDownloadSessionFactory;
+    this._downloadTimeoutMs = opts.downloadTimeoutMs || 300000;
     this._installStrategyFactory = opts.installStrategyFactory || defaultInstallStrategyFactory;
     this._fileSystemFactory = opts.fileSystemFactory || defaultFileSystemFactory;
     this._versionComparator = opts.versionComparator || compareVersions;
     this._hashCalculatorFactory = opts.hashCalculatorFactory || defaultHashCalculatorFactory;
     this._allowInsecureSSL = !!opts.allowInsecureSSL;
+    // R30: dev-only 本地更新源 (默认打包产物忽略; 见 resolveDevUpdateFeed)
+    this._devFeed = resolveDevUpdateFeed();
+    this._devFeedOrigin = this._devFeed ? new URL(this._devFeed).origin : null;
+    if (this._devFeed) {
+      console.warn(
+        `[UpdateService] DEV UPDATE FEED 生效 — 检查更新/下载走本地源: ${this._devFeed}` +
+          (app.isPackaged ? ' (打包产物 + ALLOW_PACKAGED 双开关!)' : ' (开发模式)')
+      );
+    }
     // 预构建 httpsAgent: allowInsecureSSL=true 时跳过证书校验 (用于代理/加速等导致证书异常的场景)
     this._httpsAgent = this._allowInsecureSSL ? new https.Agent({ rejectUnauthorized: false }) : undefined;
-    this._updateSource = this._updateSourceFactory(this._httpsAgent);
-    this._downloadStrategy = this._downloadStrategyFactory(this._httpsAgent);
+    this._updateSource = this._updateSourceFactory(this._httpsAgent, this._devFeed);
+    this._streamSource = this._streamSourceFactory(this._httpsAgent);
     this._installStrategy = this._installStrategyFactory();
     this._fileSystem = this._fileSystemFactory();
     this._hashCalculator = this._hashCalculatorFactory();
+    // 在飞下载会话 (cancelDownload 代理目标; 完成/失败后由 downloadUpdate finally 清引用)
+    this._activeSession = null;
     // checkForUpdate 解析 Release body 后存此处, 供 download/install 校验
     // P3-2: 全局单值改按文件名 Map — 两次 checkForUpdate (完整/Lite) 交替时
     // 旧文件不再被新 hash 误拒; 单文件场景回退 _expectedSha256 兼容
@@ -519,7 +390,8 @@ class UpdateService {
 
   /**
    * 运行时切换 allowInsecureSSL (设置页 toggle 触发, 立即生效).
-   * 重新构建 httpsAgent + updateSource + downloadStrategy; install/fileSystem 不受影响.
+   * 重新构建 httpsAgent + updateSource + streamSource; install/fileSystem 不受影响.
+   * 在飞下载会话不受影响 — 会话持自身 controller (R29 C1: 修「切换后无法取消在飞下载」竞态).
    * @param {boolean} enable
    */
   setAllowInsecureSSL(enable) {
@@ -527,8 +399,27 @@ class UpdateService {
     if (next === this._allowInsecureSSL) return;
     this._allowInsecureSSL = next;
     this._httpsAgent = next ? new https.Agent({ rejectUnauthorized: false }) : undefined;
-    this._updateSource = this._updateSourceFactory(this._httpsAgent);
-    this._downloadStrategy = this._downloadStrategyFactory(this._httpsAgent);
+    this._updateSource = this._updateSourceFactory(this._httpsAgent, this._devFeed);
+    this._streamSource = this._streamSourceFactory(this._httpsAgent);
+  }
+
+  /**
+   * R30: 下载 URL 信任校验 — 默认仅 GitHub 域 (isTrustedDownloadUrl 纯函数不变);
+   * dev-feed 模式下额外放行 feed 源同源。_devFeedOrigin 仅开发模式/双开关下非空,
+   * 打包发布产物恒为 null → 行为与现状一致。
+   * @param {string} url
+   * @returns {boolean}
+   */
+  _isTrustedDownloadUrl(url) {
+    if (isTrustedDownloadUrl(url)) return true;
+    if (this._devFeedOrigin) {
+      try {
+        return new URL(url).origin === this._devFeedOrigin;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   /**
@@ -659,12 +550,14 @@ class UpdateService {
   }
 
   /**
-   * R27: 取消进行中的更新下载 — 代理到 downloadStrategy (维护活跃 abort controller)
+   * R27: 取消进行中的更新下载 — 代理到活跃会话 (会话持自身取消旗 + abort controller)。
+   * 无活跃会话 → 幂等成功 (state=no_active), 不打扰 UI。
    */
   cancelDownload() {
-    return this._downloadStrategy && typeof this._downloadStrategy.cancelDownload === 'function'
-      ? this._downloadStrategy.cancelDownload()
-      : { success: false, error: 'no_download_strategy' };
+    if (!this._activeSession) {
+      return { success: true, state: UPDATE_DOWNLOAD_STATE.NO_ACTIVE, message: 'No active download' };
+    }
+    return this._activeSession.cancel();
   }
 
   async downloadUpdate(downloadUrl, fileName, eventSender) {
@@ -679,7 +572,7 @@ class UpdateService {
         err.code = 'invalid_file_name';
         throw err;
       }
-      if (!isTrustedDownloadUrl(downloadUrl)) {
+      if (!this._isTrustedDownloadUrl(downloadUrl)) {
         const err = new Error('非法下载地址, 拒绝下载');
         err.code = 'invalid_download_url';
         throw err;
@@ -716,7 +609,20 @@ class UpdateService {
         }
       }
 
-      const result = await this._downloadStrategy.download(downloadUrl, filePath, eventSender);
+      // R29 C1: 每次下载新建会话 (DownloadSession 持自身取消旗/controller, 单次使用);
+      // 重建 streamSource (如 allowInsecureSSL 切换) 不影响在飞会话 — 会话已捕获 openStream。
+      const session = this._downloadSessionFactory({
+        openStream: this._streamSource,
+        fileSystem: this._fileSystem,
+        timeoutMs: this._downloadTimeoutMs,
+      });
+      this._activeSession = session;
+      let result;
+      try {
+        result = await session.start(downloadUrl, filePath, eventSender);
+      } finally {
+        if (this._activeSession === session) this._activeSession = null;
+      }
 
       // UI 取消 (abort) — 临时文件已清, 直接返回, 跳过 SHA 校验防误报下载失败
       if (result && result.state === UPDATE_DOWNLOAD_STATE.CANCELLED) {
@@ -823,4 +729,5 @@ module.exports = {
   computeFileSha256,
   sanitizeUpdateFileName,
   isTrustedDownloadUrl,
+  resolveDevUpdateFeed,
 };

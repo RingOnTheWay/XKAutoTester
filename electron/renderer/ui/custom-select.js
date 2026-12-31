@@ -8,7 +8,10 @@
  * - preventScroll: wheel 拦截 handler (滚动锁), 供全局点击关闭时同用
  *
  * 拆分动机: 下拉机制独立演进 (与 settings view 的同类辅助语义对齐)。
+ * R29 C3: positionDropdown 收敛到 core/utils/dropdownPosition (原 3 份并行实现合一)。
  */
+
+import { positionDropdown as positionDropdownUtil } from '../core/utils/dropdownPosition.js';
 
 export class CustomSelects {
   /** wheel 拦截 handler (main-content.dropdown-open 时 preventDefault) */
@@ -140,46 +143,8 @@ export class CustomSelects {
   }
 
   /** options 面板视口定位 */
+  // R29 C3: 收敛到 core/utils/dropdownPosition 单一实现 (行为参数与原实现逐点对齐)
   positionDropdown(selected, options) {
-    const rect = selected.getBoundingClientRect();
-
-    if (rect.width === 0 && rect.height === 0) {
-      options.style.top = '50%';
-      options.style.left = '50%';
-      options.style.width = '200px';
-      options.style.transform = 'translate(-50%, -50%)';
-      return;
-    }
-
-    const viewportHeight = window.innerHeight;
-    options.classList.add('show');
-    const actualOptionsHeight = options.offsetHeight || 200;
-
-    const gap = 4;
-    const threshold = 2;
-    let top;
-
-    const spaceBelow = viewportHeight - rect.bottom - gap;
-    const spaceAbove = rect.top - gap;
-    const requiredSpaceBelow = actualOptionsHeight * threshold;
-
-    if (spaceAbove >= actualOptionsHeight && spaceBelow < requiredSpaceBelow) {
-      top = rect.top - actualOptionsHeight - gap;
-    } else if (spaceBelow >= actualOptionsHeight) {
-      top = rect.bottom + gap;
-    } else if (spaceAbove >= actualOptionsHeight) {
-      top = rect.top - actualOptionsHeight - gap;
-    } else {
-      if (spaceBelow >= spaceAbove) {
-        top = rect.bottom + gap;
-      } else {
-        top = Math.max(10, rect.top - actualOptionsHeight - gap);
-      }
-    }
-
-    options.style.top = `${top}px`;
-    options.style.left = `${rect.left}px`;
-    options.style.width = `${rect.width}px`;
-    options.style.transform = 'none';
+    positionDropdownUtil(selected, options);
   }
 }

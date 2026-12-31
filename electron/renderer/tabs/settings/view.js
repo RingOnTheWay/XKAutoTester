@@ -14,6 +14,8 @@
 import { hexToRgb, darkenColor, lightenColor } from '../../core/utils/color.js';
 import { formatDownloadSpeed } from '../../core/utils/format.js';
 import { renderMarkdown } from '../../core/utils/markdown.js';
+// R29 C3: 下拉定位收敛到 core/utils 单一实现
+import { positionDropdown as positionDropdownUtil } from '../../core/utils/dropdownPosition.js';
 
 export class SettingsView {
   #scrollPreventHandler = null;
@@ -768,38 +770,9 @@ export class SettingsView {
    * @param {Element} options - 待定位的下拉选项面板
    */
   positionDropdown(selected, options) {
-    const rect = selected.getBoundingClientRect();
-    // 守卫：如果 selected 不可见（如 tab 未激活），跳过定位
-    if (rect.width === 0 && rect.height === 0) return;
-
-    const gap = 4;
-    const threshold = 2;
-    const viewportHeight = window.innerHeight;
-
-    // 临时显示测量高度（原始方式）
-    const prevDisplay = options.style.display;
-    options.style.display = 'block';
-    const actualHeight = options.offsetHeight || 200;
-    options.style.display = prevDisplay;
-
-    const spaceBelow = viewportHeight - rect.bottom - gap;
-    const spaceAbove = rect.top - gap;
-
-    let top;
-    if (spaceAbove >= actualHeight && spaceBelow < actualHeight * threshold) {
-      top = rect.top - actualHeight - gap;
-    } else if (spaceBelow >= actualHeight) {
-      top = rect.bottom + gap;
-    } else if (spaceAbove >= actualHeight) {
-      top = rect.top - actualHeight - gap;
-    } else {
-      top = spaceBelow >= spaceAbove ? rect.bottom + gap : Math.max(10, rect.top - actualHeight - gap);
-    }
-
-    options.style.top = `${top}px`;
-    options.style.left = `${rect.left}px`;
-    options.style.width = `${rect.width}px`;
-    options.style.transform = 'none';
+    // R29 C3: 收敛到 core/utils/dropdownPosition 单一实现
+    // (settings 差异: 不可见时跳过定位 + display 临时测量)
+    positionDropdownUtil(selected, options, { invisible: 'skip', measure: 'display' });
   }
 
   // ─── 通用 DOM 事件绑定 helper（供 Controller 使用，消除 controller 内 document.getElementById） ───
